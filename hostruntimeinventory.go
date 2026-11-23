@@ -20,6 +20,7 @@ type runtimeModules struct {
 	renamed  map[string]bool
 	main     string
 	goBinary bool
+	packages map[string][]string // Go: entry -> its packages compiled in; nil when the table could not be read
 }
 
 type runtimeInventoryResult struct {
@@ -30,7 +31,7 @@ type runtimeInventoryResult struct {
 
 func readRuntimeModules(reader io.ReaderAt) runtimeModules {
 	if entries, renamed, main, ok := goModulesFrom(reader); ok {
-		return runtimeModules{entries: entries, renamed: renamed, main: main, goBinary: true}
+		return runtimeModules{entries: entries, renamed: renamed, main: main, goBinary: true, packages: goPackagesOf(reader)}
 	}
 	if entries, ok := rustCratesFrom(reader); ok {
 		return runtimeModules{entries: entries}
@@ -107,9 +108,26 @@ type runtimeAdditions struct {
 	Fixes      map[string]HostFix      `json:"fixes"`
 	GoBinaries map[string][]HostBinary `json:"go_binaries"`
 	Places     []string                `json:"places"` // places only the runtime snapshot saw
+	OwnerApps  map[string]string       `json:"owner_apps"`
+	GoPackages []runtimeGoPackages     `json:"go_packages"`
 	Unassessed []HostComponent         `json:"unassessed"`
 	Detail     string                  `json:"detail"`
 	Read       bool                    `json:"read"` // some process was looked at: the source is reported
+}
+
+// runtimeGoPackages is one observed Go executable's packages per entry (Packages nil: its table was unreadable).
+type runtimeGoPackages struct {
+	Entries  []string            `json:"entries"`
+	Packages map[string][]string `json:"packages"`
+}
+
+// runtimeBundle is the application bundle an executable is inside and the name it is labelled by ("" for none).
+func runtimeBundle(executable string) (bundle, label string) {
+	m := bundlePath.FindStringSubmatch(filepath.ToSlash(executable))
+	if m == nil || kegPath.MatchString(filepath.ToSlash(executable)) {
+		return "", ""
+	}
+	return filepath.FromSlash(m[1]), filepath.Base(m[1])
 }
 
 // enrichRuntimeInventory reads the components of the observed executables and adds them to the inventory, then
@@ -126,7 +144,7 @@ func (inv *HostInventory) enrichRuntimeInventory(ctx context.Context, read func(
 
 func (inv *HostInventory) runtimeAdditions(ctx context.Context, read func(*os.File) runtimeModules) runtimeAdditions {
 	r := inv.Runtime
-	a := runtimeAdditions{Paths: map[string]string{}, Fixes: map[string]HostFix{}, GoBinaries: map[string][]HostBinary{}}
+	a := runtimeAdditions{Paths: map[string]string{}, Fixes: map[string]HostFix{}, GoBinaries: map[string][]HostBinary{}, OwnerApps: map[string]string{}}
 	cache := map[string]runtimeInventoryResult{}
 	labels := runtimeExecutableLabels(*inv)
 	reads, identified := 0, 0
@@ -157,26 +175,37 @@ func (inv *HostInventory) runtimeAdditions(ctx context.Context, read func(*os.Fi
 			if reason != "" {
 				break
 			}
-			place := p.Executable
+			// the place: the one a static reader gave the file, else the application bundle it is inside, else
+			// its path
+			place, path, fix := p.Executable, p.Executable, binaryFix(filepath.Base(p.Executable), p.Executable, mods.main)
 			if label := labels[p.Executable]; label != "" {
 				place = label
+			} else if bundle, label := runtimeBundle(p.Executable); bundle != "" {
+				name := strings.TrimSuffix(strings.TrimSuffix(label, ".app"), ".systemextension")
+				place, path, fix = label, bundle, HostFix{Kind: "app", Target: name, Note: "update " + name}
+				if _, ok := inv.OwnerApps[label]; !ok {
+					a.OwnerApps[label] = name
+				}
 			}
-			if existing, ok := inv.Paths[place]; ok && existing != p.Executable {
+			if existing, ok := inv.Paths[place]; ok && existing != path && (place == p.Executable || !runtimeWithin(existing, p.Executable)) {
 				result.reason = "executable path collides with an existing installation label"
 				break
 			}
 			if _, ok := inv.Paths[place]; !ok {
-				a.Paths[place] = p.Executable
+				a.Paths[place] = path
 				if place == p.Executable {
 					a.Places = append(a.Places, place)
 				}
 			}
 			if _, ok := inv.Fixes[place]; !ok {
-				a.Fixes[place] = binaryFix(filepath.Base(p.Executable), p.Executable, mods.main)
+				a.Fixes[place] = fix
+			}
+			if mods.goBinary {
+				a.GoPackages = append(a.GoPackages, runtimeGoPackages{Entries: mods.entries, Packages: mods.packages})
 			}
 			for _, entry := range mods.entries {
 				a.Found = append(a.Found, runtimeFound{entry, place})
-				binary := HostBinary{Path: p.Executable, Name: place}
+				binary := HostBinary{Path: p.Executable, Name: filepath.Base(p.Executable), Place: place}
 				if mods.goBinary && !mods.renamed[entry] && !slices.Contains(inv.GoBinaries[entry], binary) && !slices.Contains(a.GoBinaries[entry], binary) {
 					a.GoBinaries[entry] = append(a.GoBinaries[entry], binary)
 				}
@@ -252,6 +281,17 @@ func (inv *HostInventory) applyRuntimeAdditions(a runtimeAdditions) {
 	for _, place := range a.Places {
 		h.inv.runtimePlaces[place] = true
 	}
+	if h.inv.OwnerApps == nil {
+		h.inv.OwnerApps = map[string]string{}
+	}
+	for place, app := range a.OwnerApps {
+		if _, ok := h.inv.OwnerApps[place]; !ok {
+			h.inv.OwnerApps[place] = app
+		}
+	}
+	for _, g := range a.GoPackages {
+		h.inv.addGoPackages(g.Entries, g.Packages)
+	}
 	if a.Read {
 		found := make([]found, len(a.Found))
 		for i, f := range a.Found {
@@ -296,12 +336,19 @@ func (inv *HostInventory) RefreshRuntimeMatches(ctx context.Context) {
 	}
 }
 
-// Labels can be reused for display only when every recorded binary with that name has the same path.
+// runtimeExecutableLabels are the places static readers gave executables, by path: the place recorded with the
+// binary, or (an inventory from before places were recorded) its name when every recorded binary with that name has
+// the same path.
 func runtimeExecutableLabels(inv HostInventory) map[string]string {
 	names := map[string]string{}
 	ambiguous := map[string]bool{}
+	placed := map[string]string{}
 	for _, binaries := range inv.GoBinaries {
 		for _, b := range binaries {
+			if b.Place != "" {
+				placed[b.Path] = b.Place
+				continue
+			}
 			if previous, ok := names[b.Name]; ok && previous != b.Path {
 				ambiguous[b.Name] = true
 			}
@@ -313,6 +360,9 @@ func runtimeExecutableLabels(inv HostInventory) map[string]string {
 		if !ambiguous[name] && inv.Paths[name] == path && (labels[path] == "" || name < labels[path]) {
 			labels[path] = name
 		}
+	}
+	for path, place := range placed {
+		labels[path] = place
 	}
 	return labels
 }

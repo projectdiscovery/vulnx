@@ -10,13 +10,16 @@ package vulnx
 //   language packages Python site-packages, global node_modules and Ruby gems outside the distribution's own
 //                     directories (those are OS packages already, judged by the distribution's backported fixes),
 //                     as registry purls.
-//   binaries          Go executables on PATH, from their embedded module list; Rust executables that embed their
-//                     crate list. Each module or crate becomes a registry purl.
+//   binaries          Go executables on PATH (and in Docker's plugin folders), from their embedded module list; Rust
+//                     executables that embed their crate list. Each module or crate becomes a registry purl; a Go
+//                     executable's function table also says which of a module's packages it compiles in.
 //   macOS extras      Homebrew formulae and application bundles have no package ecosystem: they are sent only when
 //                     a table below names their NVD product, and listed as not assessed otherwise. A component is
 //                     never mapped by its name alone: a wrong product that exists would be judged in its place. A
 //                     product the index does not know is listed as not checked (DropUnknownProducts). Applications
-//                     built on the Electron framework are read too: the framework and their bundled npm packages.
+//                     built on the Electron framework are read too: the framework and their bundled npm packages;
+//                     and every bundle's Go and Rust executables (Docker's CLI plugins, a VPN's tunnel), counted at
+//                     the bundle.
 //
 // Nothing is uploaded but these names and versions.
 
@@ -25,10 +28,12 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
 	"debug/buildinfo"
 	"debug/elf"
 	"debug/gosym"
 	"debug/macho"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
@@ -76,8 +81,19 @@ type HostInventory struct {
 	Images []FolderImage `json:"images,omitempty"`
 	// Skipped is what a folder scan left out: ignored paths and nested repositories (folder scans only)
 	Skipped *FolderSkipped `json:"skipped,omitempty"`
+	// GoPackages is, per Go entry, the import paths of it compiled into the executables carrying it (their union):
+	// SecurityContext leaves out an advisory whose packages none of them contains. An entry missing here, or one
+	// an executable's table could not be read for, is sent without a list.
+	GoPackages map[string][]string `json:"-"`
+	OwnerApps  map[string]string   `json:"owner_apps,omitempty"` // FoundIn label -> the application it is inside ("Docker")
+	// KegLinked is, per formula FoundIn label, whether Homebrew's opt link points at that keg: false is an older
+	// keg left behind by an upgrade (brew cleanup removes it)
+	KegLinked map[string]bool `json:"keg_linked,omitempty"`
+	HostOS    string          `json:"host_os,omitempty"`   // darwin, linux
+	HostArch  string          `json:"host_arch,omitempty"` // arm64, amd64; empty for a mounted root
 
-	runtimePlaces map[string]bool
+	runtimePlaces     map[string]bool
+	goPackagesUnknown map[string]bool
 }
 
 // HostFix is how to update what was found in one place (a FoundIn label): a command the components or Target are
@@ -119,8 +135,12 @@ type HostPending struct {
 	FoundIn               string // its FoundIn label
 }
 
-// HostBinary is an executable vulnx read: its real path and the name it was found under (a PATH link's).
-type HostBinary struct{ Path, Name string }
+// HostBinary is an executable vulnx read: its real path, the name it was found under (a PATH link's) and the place
+// it counts at (a bundle, a keg, or its name).
+type HostBinary struct {
+	Path, Name string
+	Place      string `json:",omitempty"`
+}
 
 // HostComponent is an installed component vulnx read but could not identify exactly.
 type HostComponent struct {
@@ -178,10 +198,16 @@ func HostEntries(ctx context.Context, root string) (HostInventory, error) {
 }
 
 func newHostReader(root, goos string) *hostReader {
+	// files are attributed by their real paths, so the root is one too (/tmp is /private/tmp on macOS)
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
 	h := &hostReader{ctx: context.Background(), root: root, goos: goos, seen: map[string]bool{}, binSeen: map[string]bool{},
+		dirSeen: map[string]bool{}, metaSeen: map[string]string{}, bundles: map[string]map[string]string{},
 		inv: HostInventory{FoundIn: map[string][]string{}, GoBinaries: map[string][]HostBinary{}, Fixes: map[string]HostFix{}, Paths: map[string]string{},
-			EntrySource: map[string]string{}}}
+			EntrySource: map[string]string{}, OwnerApps: map[string]string{}, KegLinked: map[string]bool{}, HostOS: goos}}
 	if root == "/" {
+		h.inv.HostArch = runtime.GOARCH
 		if home, err := os.UserHomeDir(); err == nil {
 			h.home = filepath.ToSlash(filepath.Clean(home))
 		}
@@ -194,8 +220,12 @@ type hostReader struct {
 	root, goos string
 	home       string // the scanning user's home, labelled ~; another user's is ~name
 	inv        HostInventory
-	seen       map[string]bool // entries already sent
-	binSeen    map[string]bool // executables already read, by real path: true when Go or Rust
+	seen       map[string]bool              // entries already sent
+	binSeen    map[string]bool              // executables already read, by real path: true when Go or Rust
+	dirSeen    map[string]bool              // package directories already read, by real path (a keg's site-packages is a link to its prefix's)
+	metaSeen   map[string]string            // Python metadata files already read, by real path -> the place they were counted at
+	bundles    map[string]map[string]string // application bundle -> its Info.plist strings
+	backups    int                          // backup copies of executables skipped
 }
 
 func (h *hostReader) path(rel string) string { return filepath.Join(h.root, rel) }
@@ -254,11 +284,7 @@ var homePrefix = regexp.MustCompile(`^/(Users|home)/[^/]+|^/root|^/var/root`)
 // /opt/homebrew). A label is a key as well as a name: the scanning user's home reads ~ and another user's ~name,
 // so two users' places stay apart. Anything uploaded masks every home to ~ (maskHomes).
 func (h *hostReader) label(dir string) string {
-	rel, err := filepath.Rel(h.root, dir)
-	if err != nil {
-		rel = dir
-	}
-	p := "/" + filepath.ToSlash(rel)
+	p := h.machinePath(dir)
 	if home := homePrefix.FindString(p); home != "" {
 		user := "~" + path.Base(home)
 		if home == h.home {
@@ -281,9 +307,7 @@ func (h *hostReader) at(label, path string) {
 		return
 	}
 	if h.root != "/" {
-		if rel, err := filepath.Rel(h.root, path); err == nil && !strings.HasPrefix(rel, "..") {
-			path = "/" + filepath.ToSlash(rel)
-		}
+		path = h.machinePath(path)
 	}
 	h.inv.Paths[label] = path
 }
@@ -293,6 +317,136 @@ func (h *hostReader) fix(label string, f HostFix) {
 	if _, ok := h.inv.Fixes[label]; !ok {
 		h.inv.Fixes[label] = f
 	}
+}
+
+// Places are keyed by what owns the files, the thing a person updates: an application bundle for everything inside
+// it, a Homebrew keg for everything in it (a formula's several executables, its Python packages), a Go toolchain
+// installed from go.dev for its tools; a loose executable is its own place. Paths are compared by real path, so a
+// link onto PATH and the file it names are one place, and two files that share a name are two.
+
+var (
+	kegPath    = regexp.MustCompile(`^(.*/Cellar/[^/]+/[^/]+)(/|$)`)
+	bundlePath = regexp.MustCompile(`^(.*?/[^/]+\.(app|systemextension))(/|$)`)
+)
+
+// ownerPlace is the place a file belongs to when something owns it (a bundle, a keg, a Go toolchain), registered
+// with its path and update; "" for a loose file.
+func (h *hostReader) ownerPlace(real string) string {
+	p := filepath.ToSlash(real)
+	if m := kegPath.FindStringSubmatch(p); m != nil { // a keg's files, an application inside it too
+		return h.kegPlace(filepath.FromSlash(m[1]))
+	}
+	if m := bundlePath.FindStringSubmatch(p); m != nil {
+		return h.bundlePlace(filepath.FromSlash(m[1]))
+	}
+	if dir := goToolchainRoot(real); dir != "" {
+		label := h.label(dir)
+		h.at(label, dir)
+		h.fix(label, HostFix{Kind: "binary", Target: "go", Note: "install the current Go from go.dev/dl (this one was installed at " + h.machinePath(dir) + ")"})
+		return label
+	}
+	return ""
+}
+
+// goToolchainRoot is the root of a Go distribution a file is in (/usr/local/go for /usr/local/go/bin/gofmt): a
+// directory with a VERSION file naming a go release above the file's bin or pkg/tool directory.
+func goToolchainRoot(real string) string {
+	for dir := filepath.Dir(real); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		base := filepath.Base(dir)
+		if base == "bin" || base == "pkg" || base == "tool" || strings.Contains(base, "_") {
+			continue
+		}
+		raw, err := readCapped(filepath.Join(dir, "VERSION"), maxConfigFile)
+		if err == nil && bytes.HasPrefix(raw, []byte("go1")) {
+			return dir
+		}
+		return ""
+	}
+	return ""
+}
+
+// machinePath is a path as the machine sees it, without a mounted root's prefix (the root named by a link too).
+func (h *hostReader) machinePath(p string) string {
+	if h.root == "/" {
+		return filepath.ToSlash(p)
+	}
+	for _, q := range []string{p, evalOr(p)} {
+		if rel, err := filepath.Rel(h.root, q); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return "/" + filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(p)
+}
+
+// evalOr is p's real path; for a path that does not exist (yet), its nearest existing ancestor's real path with the
+// rest joined on.
+func evalOr(p string) string {
+	rest := ""
+	for dir := p; ; dir = filepath.Dir(dir) {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(real, rest)
+		}
+		if dir == filepath.Dir(dir) {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
+// bundlePlace is an application bundle's place: its file name, updated with the application, owned by it.
+func (h *hostReader) bundlePlace(bundle string) string {
+	label := filepath.Base(bundle)
+	name := strings.TrimSuffix(strings.TrimSuffix(label, ".app"), ".systemextension")
+	h.at(label, bundle)
+	h.fix(label, HostFix{Kind: "app", Target: name, Note: "update " + name})
+	if _, ok := h.inv.OwnerApps[label]; !ok {
+		h.inv.OwnerApps[label] = h.appName(bundle)
+	}
+	return label
+}
+
+// appName is the name an application shows (CFBundleDisplayName, else CFBundleName, else its file name).
+func (h *hostReader) appName(bundle string) string {
+	info, ok := h.bundles[bundle]
+	if !ok {
+		info = h.appInfo(filepath.Join(bundle, "Contents", "Info.plist"))
+		if info == nil { // a system extension keeps it at the top
+			info = h.appInfo(filepath.Join(bundle, "Info.plist"))
+		}
+		h.bundles[bundle] = info
+	}
+	for _, k := range []string{"CFBundleDisplayName", "CFBundleName"} {
+		if v := info[k]; v != "" {
+			return v
+		}
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(filepath.Base(bundle), ".app"), ".systemextension")
+}
+
+// kegPlace is a Homebrew keg's place. The keg Homebrew's opt link points at is the formula ("go (formula)",
+// updated with brew upgrade); any other version of it is an older keg an upgrade left behind ("go 1.21.3 (old
+// keg)"), not on PATH and removed with brew cleanup.
+func (h *hostReader) kegPlace(keg string) string {
+	formula, version := filepath.Base(filepath.Dir(keg)), filepath.Base(keg)
+	label, fix, linked := formula+" (formula)", HostFix{Kind: "brew", Command: "brew upgrade", Target: formula}, true
+	if !h.kegCurrent(keg) {
+		label, fix, linked = formula+" "+version+" (old keg)", HostFix{Kind: "brew", Command: "brew cleanup", Target: formula}, false
+	}
+	h.at(label, keg)
+	h.fix(label, fix)
+	h.inv.KegLinked[label] = linked
+	return label
+}
+
+// kegCurrent is whether <prefix>/opt/<formula> resolves to keg; a formula with no opt link is taken as current.
+func (h *hostReader) kegCurrent(keg string) bool {
+	prefix := filepath.Dir(filepath.Dir(filepath.Dir(keg)))
+	opt, err := filepath.EvalSymlinks(filepath.Join(prefix, "opt", filepath.Base(filepath.Dir(keg))))
+	if err != nil {
+		return true
+	}
+	real, err := filepath.EvalSymlinks(keg)
+	return err != nil || real == opt
 }
 
 var toolVenv = regexp.MustCompile(`/(uv/tools|pipx/venvs)/([^/]+)/lib/python3`)
@@ -691,35 +845,152 @@ func (h *hostReader) languagePackages() {
 
 	dirs := h.glob(pyDirs...)
 	var py []found
+	var leftovers []HostComponent
 	for _, d := range dirs {
 		label, f := h.pythonPlace(d)
 		h.fix(label, f)
-		py = append(py, foundIn(label, pythonPackages(d))...)
+		got, stale := h.pythonFound(d, label)
+		py = append(py, got...)
+		leftovers = append(leftovers, stale...)
 	}
-	h.add("python", count(len(dirs), "site-packages dir", "site-packages dirs"), py, nil)
+	h.add("python", count(len(dirs), "site-packages dir", "site-packages dirs"), py, leftovers)
 
 	dirs = h.glob(nodeDirs...)
 	var node []found
 	for _, d := range dirs {
-		// a vulnerable dependency of a global tool is updated with the tool
-		h.fix(h.label(d), HostFix{Kind: "npm", Command: "npm update -g"})
-		node = append(node, foundIn(h.label(d), nodePackages(d, 0))...)
+		node = append(node, h.nodeFound(d)...)
 	}
 	h.add("npm", count(len(dirs), "global node_modules", "global node_modules"), node, nil)
 
 	dirs = h.glob(gemDirs...)
 	var gems []found
 	for _, d := range dirs {
-		if strings.Contains(filepath.ToSlash(d), "/System/Library/") {
-			h.fix(h.label(d), HostFix{Kind: "system", Note: "comes with macOS: updated with it"})
-		} else {
-			h.fix(h.label(d), HostFix{Kind: "gem", Command: "gem update"})
+		real, _ := filepath.EvalSymlinks(d)
+		if h.dirSeen[real] {
+			continue
 		}
-		gems = append(gems, foundIn(h.label(d), rubyGems(d))...)
-		gems = append(gems, foundIn(h.label(d), rubyGems(filepath.Join(d, "default")))...)
+		h.dirSeen[real] = true
+		label, defaults := h.label(d), h.label(d)+" (default gems)"
+		path := filepath.ToSlash(d)
+		apple := strings.HasPrefix(h.machinePath(d), "/System/Library/") || strings.HasPrefix(h.machinePath(d), "/Library/Ruby/")
+		switch {
+		case strings.Contains(path, "/System/Library/"):
+			h.fix(label, HostFix{Kind: "system", Note: "comes with macOS: updated with it"})
+		case apple: // /Library/Ruby/Gems: root-owned, and Apple's Ruby is not to be changed
+			h.fix(label, HostFix{Kind: "system", Note: "Apple's Ruby: gem update needs sudo and Apple advises against changing it; use a Homebrew or rbenv Ruby for your projects"})
+		default:
+			h.fix(label, HostFix{Kind: "gem", Command: "gem update"})
+		}
+		// a default gem ships with its Ruby: gem update installs a second copy beside it, and this one stays
+		if apple {
+			h.fix(defaults, HostFix{Kind: "system", Note: "default gems of Apple's Ruby: they come with macOS, and gem update installs a second copy beside them"})
+		} else {
+			h.fix(defaults, HostFix{Kind: "gem", Note: "default gems ship with Ruby: update that Ruby (gem update installs a second copy beside them)"})
+		}
+		h.at(defaults, filepath.Join(d, "default"))
+		gems = append(gems, foundIn(label, rubyGems(d))...)
+		gems = append(gems, foundIn(defaults, rubyGems(filepath.Join(d, "default")))...)
 	}
 	h.add("gems", count(len(dirs), "gem dir", "gem dirs"), gems, nil)
-	h.inv.NotRead = append(h.inv.NotRead, "virtualenvs and project dependencies (scan their lockfiles)")
+	h.inv.NotRead = append(h.inv.NotRead, "virtualenvs, conda environments and project dependencies (scan their lockfiles)",
+		"packages of version managers this scan does not list (mise, asdf, volta, bun, pnpm)")
+}
+
+// pythonFound reads a site-packages directory once by its real path (a python@3.12 keg's site-packages is a link
+// to the prefix's lib/python3.12/site-packages), for the place in. A distribution whose metadata file is a link into
+// another formula's keg (Homebrew links certifi into each Python's site-packages) belongs to that formula. Where one
+// distribution has several metadata directories, the one the installed files match counts and the others are
+// leftovers, returned as not assessed.
+func (h *hostReader) pythonFound(dir, in string) (out []found, leftovers []HostComponent) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil || h.dirSeen[real] {
+		return nil, nil
+	}
+	h.dirSeen[real] = true
+	dirKeg := kegPath.FindStringSubmatch(filepath.ToSlash(real))
+	current, stale := pickCurrentDists(dir, pythonDists(dir))
+	for _, d := range current {
+		entry := d.entry()
+		metaReal, err := filepath.EvalSymlinks(d.meta)
+		if err != nil {
+			metaReal = d.meta
+		}
+		if place, ok := h.metaSeen[metaReal]; ok {
+			out = append(out, found{entry, place})
+			continue
+		}
+		place := in
+		if m := kegPath.FindStringSubmatch(filepath.ToSlash(metaReal)); m != nil && (dirKeg == nil || dirKeg[1] != m[1]) {
+			place = h.kegPlace(filepath.FromSlash(m[1]))
+		}
+		h.metaSeen[metaReal] = place
+		out = append(out, found{entry, place})
+	}
+	for _, d := range stale {
+		leftovers = append(leftovers, HostComponent{Name: d.name, Version: d.version,
+			Reason: "leftover metadata in " + maskHomes(h.machinePath(dir)) + ": another install of " + d.name + " replaced it"})
+	}
+	return out, leftovers
+}
+
+// nodeFound reads a global node_modules directory once by its real path, one place per top-level package: a
+// vulnerable dependency of a global tool is updated with the tool (npm update -g <tool>). npm in a Homebrew
+// prefix came with the node formula and is updated with it.
+func (h *hostReader) nodeFound(dir string) []found {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil || h.dirSeen[real] {
+		return nil
+	}
+	h.dirSeen[real] = true
+	var out []found
+	base := h.label(dir)
+	for _, tool := range nodeTools(dir) {
+		entries := nodePackageTree(tool.dir, 0)
+		if len(entries) == 0 {
+			continue
+		}
+		place := ""
+		if tool.name == "npm" && (strings.HasSuffix(base, "/homebrew") || strings.HasSuffix(base, "/.linuxbrew") || base == "/usr/local") {
+			if keg, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(filepath.Dir(dir)), "opt", "node")); err == nil {
+				place = h.kegPlace(keg)
+			}
+		}
+		if place == "" {
+			place = base + " (npm " + tool.name + ")"
+			h.at(place, tool.dir)
+			h.fix(place, HostFix{Kind: "npm", Command: "npm update -g", Target: tool.name})
+		}
+		out = append(out, foundIn(place, entries)...)
+	}
+	return out
+}
+
+type nodeTool struct{ name, dir string }
+
+// nodeTools are the packages at the top of a node_modules directory (scoped ones included); linked packages
+// (symlinks to a working copy) are local code and left out.
+func nodeTools(dir string) []nodeTool {
+	var out []nodeTool
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	for _, e := range ents {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if !strings.HasPrefix(e.Name(), "@") {
+			out = append(out, nodeTool{e.Name(), filepath.Join(dir, e.Name())})
+			continue
+		}
+		scoped, _ := os.ReadDir(filepath.Join(dir, e.Name()))
+		for _, s := range scoped {
+			if s.IsDir() {
+				out = append(out, nodeTool{e.Name() + "/" + s.Name(), filepath.Join(dir, e.Name(), s.Name())})
+			}
+		}
+	}
+	return out
 }
 
 func count(n int, one, many string) string {
@@ -732,9 +1003,29 @@ func count(n int, one, many string) string {
 var pypiNameSep = regexp.MustCompile(`[-_.]+`)
 
 // pythonPackages reads a site-packages directory: each *.dist-info/METADATA or *.egg-info/PKG-INFO names one
-// installed distribution.
+// installed distribution; of several for one name, the one installed (pickCurrentDists).
 func pythonPackages(dir string) []string {
-	var out []string
+	current, _ := pickCurrentDists(dir, pythonDists(dir))
+	out := make([]string, len(current))
+	for i, d := range current {
+		out[i] = d.entry()
+	}
+	return out
+}
+
+// pyDist is one distribution's metadata in a site-packages directory.
+type pyDist struct {
+	name, version string // name normalized as PyPI does
+	info          string // its .dist-info or .egg-info (a directory, or an egg-info file)
+	meta          string // its METADATA or PKG-INFO
+}
+
+func (d pyDist) entry() string {
+	return fmt.Sprintf("pkg:pypi/%s@%s", d.name, url.PathEscape(d.version))
+}
+
+func pythonDists(dir string) []pyDist {
+	var out []pyDist
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -756,9 +1047,129 @@ func pythonPackages(dir string) []string {
 			continue
 		}
 		name = pypiNameSep.ReplaceAllString(strings.ToLower(name), "-")
-		out = append(out, fmt.Sprintf("pkg:pypi/%s@%s", name, url.PathEscape(version)))
+		out = append(out, pyDist{name: name, version: version, info: filepath.Join(dir, e.Name()), meta: meta})
 	}
 	return out
+}
+
+// pickCurrentDists keeps, of several metadata directories for one distribution (an egg-info an old setup.py
+// install left, a dist-info a crashed pip left), the one whose files are installed: a dist-info whose RECORD hash
+// for a module file differs from the file is out; then the one whose version the module's __version__ names; then
+// the most recently written. A name with one metadata directory is kept as it is.
+func pickCurrentDists(dir string, dists []pyDist) (current, stale []pyDist) {
+	byName := map[string][]pyDist{}
+	var order []string
+	for _, d := range dists {
+		if _, ok := byName[d.name]; !ok {
+			order = append(order, d.name)
+		}
+		byName[d.name] = append(byName[d.name], d)
+	}
+	for _, name := range order {
+		group := byName[name]
+		if len(group) == 1 {
+			current = append(current, group[0])
+			continue
+		}
+		keep := group
+		if matched := filterDists(keep, func(d pyDist) bool { return recordMatches(dir, d) >= 0 }); len(matched) > 0 {
+			keep = matched
+		}
+		if len(keep) > 1 {
+			if v := moduleVersion(dir, keep[0]); v != "" {
+				if matched := filterDists(keep, func(d pyDist) bool { return d.version == v }); len(matched) > 0 {
+					keep = matched
+				}
+			}
+		}
+		if len(keep) > 1 {
+			newest := keep[0]
+			for _, d := range keep[1:] {
+				if modTime(d.meta).After(modTime(newest.meta)) {
+					newest = d
+				}
+			}
+			keep = []pyDist{newest}
+		}
+		current = append(current, keep[0])
+		for _, d := range group {
+			if d != keep[0] {
+				stale = append(stale, d)
+			}
+		}
+	}
+	return current, stale
+}
+
+func filterDists(ds []pyDist, keep func(pyDist) bool) []pyDist {
+	var out []pyDist
+	for _, d := range ds {
+		if keep(d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func modTime(path string) time.Time {
+	st, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}
+	}
+	return st.ModTime()
+}
+
+// recordMatches checks a dist-info's RECORD against one installed module file it lists with a hash: 1 when the
+// file's sha256 is the one recorded, -1 when it differs or the file is gone, 0 when there is nothing to check (an
+// egg-info, no RECORD, no hashed module file).
+func recordMatches(dir string, d pyDist) int {
+	if !strings.HasSuffix(d.info, ".dist-info") {
+		return 0
+	}
+	raw, err := readCapped(filepath.Join(d.info, "RECORD"), maxConfigFile)
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Split(strings.TrimSpace(line), ",")
+		if len(f) < 2 || !strings.HasSuffix(f[0], ".py") || strings.HasPrefix(f[0], "..") || strings.HasPrefix(f[0], "/") ||
+			strings.Contains(f[0], ".dist-info/") || !strings.HasPrefix(f[1], "sha256=") {
+			continue
+		}
+		body, err := readCapped(filepath.Join(dir, filepath.FromSlash(f[0])), 64<<20)
+		if err != nil {
+			return -1
+		}
+		sum := sha256.Sum256(body)
+		if base64.RawURLEncoding.EncodeToString(sum[:]) == strings.TrimRight(strings.TrimPrefix(f[1], "sha256="), "=") {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+var dunderVersion = regexp.MustCompile(`(?m)^__version__\s*(?::\s*str\s*)?=\s*['"]([^'"]+)['"]`)
+
+// moduleVersion is the __version__ a distribution's top-level module declares ("" when it declares none): the
+// module named in its top_level.txt, else the distribution's name.
+func moduleVersion(dir string, d pyDist) string {
+	module := strings.ReplaceAll(d.name, "-", "_")
+	if raw, err := readCapped(filepath.Join(d.info, "top_level.txt"), maxConfigFile); err == nil {
+		if first, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n"); first != "" {
+			module = strings.TrimSpace(first)
+		}
+	}
+	for _, f := range []string{filepath.Join(module, "__init__.py"), module + ".py", filepath.Join(module, "__about__.py"), filepath.Join(module, "_version.py")} {
+		raw, err := readCapped(filepath.Join(dir, f), 1<<20)
+		if err != nil {
+			continue
+		}
+		if m := dunderVersion.FindSubmatch(raw); m != nil {
+			return string(m[1])
+		}
+	}
+	return ""
 }
 
 // pythonMetadata reads Name and Version from the header block of a core metadata file.
@@ -822,6 +1233,18 @@ func nodePackages(dir string, depth int) []string {
 	return out
 }
 
+// nodePackageTree is one package directory: its own package and the packages in its node_modules.
+func nodePackageTree(dir string, depth int) []string {
+	var out []string
+	if raw, err := readCapped(filepath.Join(dir, "package.json"), maxConfigFile); err == nil {
+		var pj struct{ Name, Version string }
+		if json.Unmarshal(raw, &pj) == nil && pj.Name != "" && pj.Version != "" {
+			out = append(out, npmPurl(pj.Name, pj.Version))
+		}
+	}
+	return append(out, nodePackages(filepath.Join(dir, "node_modules"), depth+1)...)
+}
+
 var (
 	gemspecName    = regexp.MustCompile(`\.name\s*=\s*["']([^"']+)["']`)
 	gemspecVersion = regexp.MustCompile(`\.version\s*=\s*["']([^"']+)["']`)
@@ -854,9 +1277,11 @@ func rubyGems(dir string) []string {
 // binaries reads the Go and Rust executables in the PATH directories.
 func (h *hostReader) binaries() {
 	dirs := []string{"usr/local/bin", "usr/local/sbin", "usr/bin", "usr/sbin", "bin", "sbin"}
-	dirs = append(dirs, h.inHomes("go/bin", ".cargo/bin", ".local/bin", "bin")...)
+	// Docker's CLI plugins and tools that keep their own bin folder off PATH
+	dirs = append(dirs, "usr/local/lib/docker/cli-plugins", "usr/libexec/docker/cli-plugins")
+	dirs = append(dirs, h.inHomes("go/bin", ".cargo/bin", ".local/bin", "bin", ".docker/cli-plugins", ".jarvis/bin", ".pdtm/go/bin")...)
 	if h.goos == "darwin" {
-		dirs = append(dirs, "opt/homebrew/bin", "opt/homebrew/sbin")
+		dirs = append(dirs, "opt/homebrew/bin", "opt/homebrew/sbin", "opt/homebrew/lib/docker/cli-plugins")
 	}
 	if h.goos == "darwin" || h.exists("home/linuxbrew/.linuxbrew") {
 		dirs = append(dirs, "home/linuxbrew/.linuxbrew/bin")
@@ -874,6 +1299,66 @@ func (h *hostReader) binaries() {
 	h.inv.NotRead = append(h.inv.NotRead, "Rust binaries built without an embedded crate list; other compiled programs no package manager installed")
 }
 
+// backupName is a copy a tool or a person kept of an executable before replacing it (jarvis.bak-20261107,
+// tool-before-upgrade, tool.before-fix, tool.old): not what runs, so not read.
+var backupName = regexp.MustCompile(`\.(bak|old|orig|backup)([-._]|$)|[.-]before[-._]|~$`)
+
+// readExecutable reads one executable, found under name, once by its real path: its Go modules or Rust crates,
+// counted at the place that owns the file (a bundle, a keg) or, loose, at its own name.
+// In a bundle (inBundle) a file without an execute bit is read too: some applications set it when they first run
+// what they ship.
+func (h *hostReader) readExecutable(name, path string, b *binaryModules, inBundle bool) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return
+	}
+	if judged, ok := h.binSeen[real]; ok {
+		if judged {
+			b.judged++
+		}
+		return
+	}
+	st, err := os.Stat(real)
+	if err != nil || !st.Mode().IsRegular() || (st.Mode()&0o111 == 0 && !inBundle) || st.Size() > runtimeExecutableSize {
+		return // not marked read: a bundle's walk reads a file without an execute bit
+	}
+	h.binSeen[real] = false
+	if backupName.MatchString(filepath.Base(path)) {
+		h.backups++
+		return
+	}
+	place := func(main string) string {
+		if owner := h.ownerPlace(real); owner != "" {
+			return owner
+		}
+		label := name
+		if prev, ok := h.inv.Paths[label]; ok && prev != h.machinePath(real) {
+			label = h.label(real) // another file of that name has the name: this one is its path
+		}
+		h.at(label, real)
+		h.fix(label, binaryFix(name, real, main))
+		return label
+	}
+	if mods, renamed, main, ok := goModules(real); ok {
+		in := place(main)
+		b.goBins++
+		b.goEntries = append(b.goEntries, foundIn(in, mods)...)
+		h.inv.addGoPackages(mods, goPackagesFile(real))
+		for _, m := range mods {
+			if !renamed[m] {
+				h.inv.GoBinaries[m] = append(h.inv.GoBinaries[m], HostBinary{Path: real, Name: name, Place: in})
+			}
+		}
+	} else if crates, ok := rustCrates(real); ok {
+		b.rustBins++
+		b.rustEntries = append(b.rustEntries, foundIn(place(""), crates)...)
+	} else {
+		return
+	}
+	h.binSeen[real] = true
+	b.judged++
+}
+
 type binaryModules struct {
 	goEntries, rustEntries []found
 	goBins, rustBins       int
@@ -889,41 +1374,7 @@ func (h *hostReader) readBinaries(dirs []string) binaryModules {
 			continue
 		}
 		for _, e := range ents {
-			real, err := filepath.EvalSymlinks(filepath.Join(d, e.Name()))
-			if err != nil {
-				continue
-			}
-			if judged, ok := h.binSeen[real]; ok {
-				if judged {
-					b.judged++
-				}
-				continue
-			}
-			h.binSeen[real] = false
-			st, err := os.Stat(real)
-			if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
-				continue
-			}
-			if mods, renamed, main, ok := goModules(real); ok {
-				h.at(e.Name(), real)
-				h.fix(e.Name(), binaryFix(e.Name(), real, main))
-				b.goBins++
-				b.goEntries = append(b.goEntries, foundIn(e.Name(), mods)...)
-				for _, m := range mods {
-					if !renamed[m] {
-						h.inv.GoBinaries[m] = append(h.inv.GoBinaries[m], HostBinary{Path: real, Name: e.Name()})
-					}
-				}
-			} else if crates, ok := rustCrates(real); ok {
-				h.at(e.Name(), real)
-				h.fix(e.Name(), binaryFix(e.Name(), real, ""))
-				b.rustBins++
-				b.rustEntries = append(b.rustEntries, foundIn(e.Name(), crates)...)
-			} else {
-				continue
-			}
-			h.binSeen[real] = true
-			b.judged++
+			h.readExecutable(e.Name(), filepath.Join(d, e.Name()), &b, false)
 		}
 	}
 	return b
@@ -1170,6 +1621,11 @@ func (h *hostReader) homebrew() {
 	for _, cellar := range h.glob("opt/homebrew/Cellar", "usr/local/Cellar", "home/linuxbrew/.linuxbrew/Cellar") {
 		names, _ := os.ReadDir(cellar)
 		for _, n := range names {
+			// a link (Cellar/postgresql -> postgresql@14, python-certifi -> certifi) is an old name of a formula
+			// read under its own
+			if n.Type()&os.ModeSymlink != 0 {
+				continue
+			}
 			versions, _ := os.ReadDir(filepath.Join(cellar, n.Name()))
 			for _, v := range versions {
 				if !v.IsDir() || strings.HasPrefix(v.Name(), ".") {
@@ -1179,12 +1635,17 @@ func (h *hostReader) homebrew() {
 				keg := filepath.Join(cellar, n.Name(), v.Name())
 				contents, read := h.kegContents(keg)
 				entries = append(entries, contents...)
-				in := n.Name() + " (formula)"
-				h.at(in, keg)
-				h.fix(in, HostFix{Kind: "brew", Command: "brew upgrade", Target: n.Name()})
+				in := h.kegPlace(keg)
 				base, _, _ := strings.Cut(n.Name(), "@")
 				if products, ok := brewProducts[base]; ok {
-					ver := brewRevision.ReplaceAllString(v.Name(), "")
+					// a keg with nothing runnable (python@3.9's leftover Python Launcher and man pages) is not the
+					// product: its CVEs are not on this machine
+					if !kegRunnable(keg) {
+						h.inv.DataOnly = append(h.inv.DataOnly, HostComponent{Name: n.Name(), Version: v.Name(), Source: "homebrew",
+							Reason: "no program or library in the keg: an upgrade's leftover"})
+						continue
+					}
+					ver := brewVersion(base, keg, brewRevision.ReplaceAllString(v.Name(), ""))
 					for _, p := range products {
 						entries = append(entries, found{productCPE(p, ver), in})
 					}
@@ -1215,15 +1676,17 @@ func (h *hostReader) homebrew() {
 // kegContents is what one installed formula carries with an exact identifier; read is false when it carries
 // nothing (its executables already read from PATH count).
 func (h *hostReader) kegContents(keg string) (out []found, read bool) {
-	in := filepath.Base(filepath.Dir(keg)) + " (formula)"
-	h.at(in, keg)
-	h.fix(in, HostFix{Kind: "brew", Command: "brew upgrade", Target: filepath.Base(filepath.Dir(keg))})
+	in := h.kegPlace(keg)
 	for _, d := range globAll(filepath.Join(keg, "lib/python3*/site-packages"), filepath.Join(keg, "libexec/lib/python3*/site-packages"),
 		filepath.Join(keg, "libexec/venv/lib/python3*/site-packages"), filepath.Join(keg, "Frameworks/Python.framework/Versions/*/lib/python3*/site-packages")) {
-		out = append(out, foundIn(in, pythonPackages(d))...)
+		got, _ := h.pythonFound(d, in) // a leftover in a keg goes with the keg
+		out = append(out, got...)
 	}
 	for _, d := range globAll(filepath.Join(keg, "lib/node_modules"), filepath.Join(keg, "libexec/lib/node_modules")) {
-		out = append(out, foundIn(in, nodePackages(d, 0))...)
+		if real, err := filepath.EvalSymlinks(d); err == nil && !h.dirSeen[real] {
+			h.dirSeen[real] = true
+			out = append(out, foundIn(in, nodePackages(d, 0))...)
+		}
 	}
 	b := h.readBinaries(globAll(filepath.Join(keg, "bin"), filepath.Join(keg, "sbin"), filepath.Join(keg, "libexec/bin")))
 	out = append(out, b.goEntries...)
@@ -1329,6 +1792,51 @@ func hasExecutable(dir string) bool {
 	return found || walked != nil
 }
 
+// kegRunnable is whether a keg holds a program or a library where Homebrew puts them (bin, sbin, libexec, lib,
+// Frameworks): an application or data at the keg's top (python@3.9's "Python Launcher 3.app", share/man) is not the
+// formula's product. A keg that could not be read through counts as runnable.
+func kegRunnable(keg string) bool {
+	for _, d := range []string{"bin", "sbin", "libexec", "lib", "Frameworks"} {
+		if _, err := os.Stat(filepath.Join(keg, d)); err == nil && hasExecutable(filepath.Join(keg, d)) {
+			return true
+		}
+	}
+	return false
+}
+
+// brewVersions are formulae whose upstream (and NVD) numbers releases differently from the formula's version, with
+// where the keg records upstream's: llama.cpp's formula is tagged 0.8.0, its CVEs name builds (b3561), and its
+// CMake package config records the build number. Without that record the formula's version is sent.
+var brewVersions = map[string]func(keg string) string{
+	"llama.cpp": func(keg string) string {
+		return cmakeBuild(filepath.Join(keg, "lib/cmake/llama/llama-config.cmake"), "LLAMA_BUILD_NUMBER")
+	},
+}
+
+// brewVersion is the version a formula's product is sent with: the keg's own record of upstream's when
+// brewVersions has one, else the formula's.
+func brewVersion(base, keg, formulaVersion string) string {
+	if read, ok := brewVersions[base]; ok {
+		if v := read(keg); v != "" {
+			return v
+		}
+	}
+	return formulaVersion
+}
+
+// cmakeBuild reads set(<variable> <n>) from a CMake file as the build bNNNN.
+func cmakeBuild(path, variable string) string {
+	raw, err := readCapped(path, maxConfigFile)
+	if err != nil {
+		return ""
+	}
+	m := regexp.MustCompile(`(?m)^\s*set\(\s*` + regexp.QuoteMeta(variable) + `\s+"?(\d+)"?\s*\)`).FindSubmatch(raw)
+	if m == nil || string(m[1]) == "0" {
+		return ""
+	}
+	return "b" + string(m[1])
+}
+
 var brewRevision = regexp.MustCompile(`_\d+$`)
 
 func productCPE(vendorProduct, version string) string {
@@ -1372,15 +1880,20 @@ var appProducts = map[string]string{
 func (h *hostReader) applications() {
 	var entries []found
 	var notAssessed []HostComponent
+	var bins binaryModules
 	bundles := h.glob(append([]string{"Applications/*.app", "Applications/Utilities/*.app"}, h.inHomes("Applications/*.app")...)...)
 	for _, b := range bundles {
 		info := h.appInfo(filepath.Join(b, "Contents", "Info.plist"))
+		h.bundles[b] = info
 		id, ver := info["CFBundleIdentifier"], info["CFBundleShortVersionString"]
 		if ver == "" {
 			ver = info["CFBundleVersion"]
 		}
 		name := strings.TrimSuffix(filepath.Base(b), ".app")
 		h.at(name+".app", b)
+		if !strings.HasPrefix(id, "com.apple.") { // Apple's own carry no Go or Rust package list, and Xcode is vast
+			h.bundleExecutables(b, &bins)
+		}
 		bundled := h.electronContents(b)
 		if len(bundled) > 0 {
 			h.fix(name+".app", HostFix{Kind: "app", Target: name, Note: "update " + name})
@@ -1398,9 +1911,94 @@ func (h *hostReader) applications() {
 		if _, ai := aiApps[id]; ai || len(bundled) > 0 { // an AI application is aiTools' to report
 			continue
 		}
+		if bundleRead(bins, name+".app") {
+			continue // its executables were read
+		}
 		notAssessed = append(notAssessed, HostComponent{Name: name, Version: ver})
 	}
 	h.add("applications", count(len(bundles), "bundle", "bundles"), entries, notAssessed)
+	// system extensions (network filters, VPN tunnels) are bundles an application installs outside itself
+	exts := h.glob("Library/SystemExtensions/*/*.systemextension")
+	for _, b := range exts {
+		h.bundleExecutables(b, &bins)
+	}
+	h.add("application binaries", fmt.Sprintf("%s in %s", count(bins.goBins+bins.rustBins, "Go or Rust executable", "Go or Rust executables"),
+		count(len(bundles)+len(exts), "bundle", "bundles")), append(bins.goEntries, bins.rustEntries...), nil)
+	if h.backups > 0 {
+		h.inv.NotRead = append(h.inv.NotRead, count(h.backups, "backup copy of an executable (name.bak, -before-)", "backup copies of executables (name.bak, -before-)")+": not what runs")
+	}
+	h.inv.NotRead = append(h.inv.NotRead, "Apple's own applications' executables (updated with macOS)",
+		"Homebrew casks' files outside an application bundle, unless linked onto PATH",
+		"executables tools keep in ~/Library/Application Support and /Library/Application Support (staged updates among them)")
+}
+
+// bundleRead is whether some executable of a bundle was read at place.
+func bundleRead(b binaryModules, place string) bool {
+	for _, f := range append(b.goEntries, b.rustEntries...) {
+		if f.in == place {
+			return true
+		}
+	}
+	return false
+}
+
+// bundleExecutableLimit bounds the executables read in one bundle, bundleEntryLimit the files looked at.
+const (
+	bundleExecutableLimit = 400
+	bundleEntryLimit      = 100000
+	bundleExecutableMin   = 256 << 10 // a Go or Rust program is larger; scripts and stubs are not read
+)
+
+// bundleExecutables reads the Go and Rust executables inside a bundle (Contents/MacOS, Resources/bin,
+// Resources/cli-plugins, Helpers, nested applications, an Electron app's node_modules), by their Mach-O or ELF
+// header, each counted at the bundle: Docker Desktop's CLI plugins and daemons, a VPN's tunnel, an editor's
+// bundled esbuild.
+func (h *hostReader) bundleExecutables(bundle string, b *binaryModules) {
+	seen, read := 0, 0
+	_ = filepath.WalkDir(bundle, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		seen++
+		if seen > bundleEntryLimit || read >= bundleExecutableLimit {
+			return filepath.SkipAll
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == "_CodeSignature" || strings.HasSuffix(name, ".lproj") || strings.HasSuffix(name, ".dSYM") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		st, err := d.Info()
+		if err != nil || st.Size() < bundleExecutableMin || !executableMagic(path) {
+			return nil
+		}
+		read++
+		h.readExecutable(name, path, b, true)
+		return nil
+	})
+}
+
+// executableMagic is whether a file starts as a Mach-O (thin or universal) or ELF executable.
+func executableMagic(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	var head [4]byte
+	_, rerr := io.ReadFull(f, head[:])
+	if f.Close() != nil || rerr != nil {
+		return false
+	}
+	switch binary.BigEndian.Uint32(head[:]) {
+	case 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0x7f454c46:
+		return true
+	}
+	return false
 }
 
 // appInfo reads the string values of an Info.plist's top-level dictionary. Binary property lists are converted
@@ -1643,10 +2241,13 @@ func machoPclntab(path string, mf *macho.File) ([]byte, uint64, error) {
 // sbomPlace is one place components were found in, as the SBOM names it for a reader of the report: where it is on
 // disk and how it is updated. Home directories read ~.
 type sbomPlace struct {
-	Name string `json:"name"`
-	Path string `json:"path,omitempty"`
-	Kind string `json:"kind,omitempty"` // HostFix.Kind
-	Fix  string `json:"fix,omitempty"`  // the command to run, else what to do in words
+	Name     string `json:"name"`
+	Path     string `json:"path,omitempty"`
+	Kind     string `json:"kind,omitempty"`      // HostFix.Kind
+	Fix      string `json:"fix,omitempty"`       // the command to run, else what to do in words
+	OwnerApp string `json:"owner_app,omitempty"` // the application the place is inside ("Docker")
+	// KegLinked, on a Homebrew keg, is whether opt/<formula> points at it; false: an older keg (brew cleanup)
+	KegLinked *bool `json:"keg_linked,omitempty"`
 }
 
 var (
@@ -1667,8 +2268,23 @@ func fixLine(f HostFix) string {
 
 // CycloneDX is the inventory as a CycloneDX 1.5 JSON SBOM: one component per entry, by its purl or CPE, with where
 // it was found as properties, and each such place's disk location and update action on the document's subject. It
-// is what --host checked, in a form other tools read and SecurityContext stores: homes read ~, and nothing seen
-// only by the runtime snapshot (its places, its source) is in it.
+// is what --host checked, in a form other tools read and SecurityContext stores: homes read ~. An executable only
+// the runtime snapshot read is named by its path (and the application it is inside), never as running: the
+// snapshot itself and its source stay here.
+//
+// Properties SecurityContext reads:
+//
+//	component  vulnx:source       the reader that found it
+//	           vulnx:found_in     each place it was found in (repeated)
+//	           vulnx:owner_app    each application a place of it is inside, by the name it shows ("Docker")
+//	           vulnx:keg_linked   for one found in Homebrew kegs: "false" when every such keg is an older one
+//	                              an upgrade left behind (brew cleanup), else "true"
+//	           vulnx:go_packages  for a Go module or the standard library: a JSON list of its import paths
+//	                              compiled into the executables carrying this version (their union, from the
+//	                              function name table); absent when some executable's table could not be read
+//	host       vulnx:host_os      darwin, linux
+//	           vulnx:host_arch    arm64, amd64 (absent for a mounted root)
+//	           vulnx:place        each place as JSON: name, path, kind, fix, owner_app, keg_linked
 func (inv HostInventory) CycloneDX(now time.Time) ([]byte, error) {
 	type property struct {
 		Name  string `json:"name"`
@@ -1706,17 +2322,34 @@ func (inv HostInventory) CycloneDX(now time.Time) ([]byte, error) {
 		if src := inv.EntrySource[e]; src != "" && src != runtimeInventorySource {
 			c.Properties = append(c.Properties, property{"vulnx:source", src})
 		}
+		has := func(name, value string) bool {
+			return slices.ContainsFunc(c.Properties, func(p property) bool { return p.Name == name && p.Value == value })
+		}
+		keg := ""
 		for _, in := range inv.FoundIn[e] {
-			if inv.runtimePlaces[in] {
-				continue
-			}
 			masked := maskHomes(in)
-			if !slices.ContainsFunc(c.Properties, func(p property) bool { return p.Name == "vulnx:found_in" && p.Value == masked }) {
+			if !has("vulnx:found_in", masked) {
 				c.Properties = append(c.Properties, property{"vulnx:found_in", masked})
 			}
 			if _, ok := named[masked]; !ok {
 				named[masked] = in
 			}
+			if app := inv.OwnerApps[in]; app != "" && !has("vulnx:owner_app", app) {
+				c.Properties = append(c.Properties, property{"vulnx:owner_app", app})
+			}
+			if linked, ok := inv.KegLinked[in]; ok && keg != "true" {
+				keg = strconv.FormatBool(linked)
+			}
+		}
+		if keg != "" { // false: found only in kegs an upgrade left behind
+			c.Properties = append(c.Properties, property{"vulnx:keg_linked", keg})
+		}
+		if pkgs := inv.GoPackages[e]; len(pkgs) > 0 && !inv.goPackagesUnknown[e] {
+			value, err := json.Marshal(pkgs)
+			if err != nil {
+				return nil, err
+			}
+			c.Properties = append(c.Properties, property{"vulnx:go_packages", string(value)})
 		}
 		components = append(components, c)
 	}
@@ -1729,9 +2362,12 @@ func (inv HostInventory) CycloneDX(now time.Time) ([]byte, error) {
 	var places []property
 	for _, name := range labels {
 		label := named[name]
-		place := sbomPlace{Name: name, Path: maskHomes(inv.Paths[label])}
+		place := sbomPlace{Name: name, Path: maskHomes(inv.Paths[label]), OwnerApp: inv.OwnerApps[label]}
 		if fix, ok := inv.Fixes[label]; ok {
 			place.Kind, place.Fix = fix.Kind, fixLine(fix)
+		}
+		if linked, ok := inv.KegLinked[label]; ok {
+			place.KegLinked = &linked
 		}
 		if place.Path == "" && place.Fix == "" {
 			continue
@@ -1742,8 +2378,15 @@ func (inv HostInventory) CycloneDX(now time.Time) ([]byte, error) {
 		}
 		places = append(places, property{"vulnx:place", string(value)})
 	}
-	if len(places) > 0 {
-		subject["properties"] = places
+	var host []property
+	if inv.HostOS != "" {
+		host = append(host, property{"vulnx:host_os", inv.HostOS})
+	}
+	if inv.HostArch != "" {
+		host = append(host, property{"vulnx:host_arch", inv.HostArch})
+	}
+	if all := append(host, places...); len(all) > 0 {
+		subject["properties"] = all
 	}
 	return json.MarshalIndent(map[string]any{
 		"bomFormat":   "CycloneDX",

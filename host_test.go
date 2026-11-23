@@ -132,8 +132,8 @@ func TestHostUserHomes(t *testing.T) {
 	}
 }
 
-// TestHostCycloneDXPrivate keeps users and what only the runtime snapshot saw out of the SBOM, and names an OS
-// package by its own name with the distribution as its group.
+// TestHostCycloneDXPrivate keeps users out of the SBOM, names an executable only the runtime snapshot read by its
+// path but never as running, and names an OS package by its own name with the distribution as its group.
 func TestHostCycloneDXPrivate(t *testing.T) {
 	deb := "pkg:deb/debian/libc6@2.36-9?arch=arm64&distro=debian-12"
 	inv := HostInventory{OS: "debian 12", Entries: []string{deb, "pkg:golang/example.com/tool@v1.0.0"},
@@ -145,12 +145,12 @@ func TestHostCycloneDXPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"group": "debian"`, `"name": "libc6"`, `"value": "~/go/bin"`} {
+	for _, want := range []string{`"group": "debian"`, `"name": "libc6"`, `"value": "~/go/bin"`, `"value": "/opt/srv/tool"`} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("missing %s", want)
 		}
 	}
-	for _, never := range []string{"bob", "/opt/srv", runtimeInventorySource, `"name": "debian/libc6"`} {
+	for _, never := range []string{"bob", runtimeInventorySource, `"name": "debian/libc6"`} {
 		if strings.Contains(string(raw), never) {
 			t.Errorf("the SBOM holds %s", never)
 		}
@@ -350,9 +350,11 @@ func TestHostLinuxSources(t *testing.T) {
 	hasNone(t, inv.Entries, "distro-owned", "not-a-header", "forked", "rusttool")
 	for entry, want := range map[string]string{
 		"pkg:pypi/requests@2.19.0": "/usr/local (python3.10)",
-		"pkg:pypi/legacy@0.3":      "~alice/.local (python3.10)", // a mounted root has no scanning user: every home is named
-		"pkg:npm/corepack@0.18.0":  "~alice/.nvm/versions/node/v20.1.0",
-		"pkg:gem/json@2.6.1":       "/var/lib/gems/3.0.0",
+		"pkg:pypi/legacy@0.3":      "~alice/.local (python3.10)",                       // a mounted root has no scanning user: every home is named
+		"pkg:npm/corepack@0.18.0":  "~alice/.nvm/versions/node/v20.1.0 (npm corepack)", // a global tool is its own place
+		"pkg:npm/lodash@4.17.20":   "/usr/local (npm @scope/tool)",                     // a dependency goes with its tool
+		"pkg:gem/rack@2.0.0":       "/var/lib/gems/3.0.0",
+		"pkg:gem/json@2.6.1":       "/var/lib/gems/3.0.0 (default gems)",
 		"pkg:cargo/hyper@0.14.10":  "rusttool",
 		goStdlib():                 "gotool",
 		"pkg:deb/ubuntu/bash@5.1-6ubuntu1?arch=amd64&distro=ubuntu-22.04": "dpkg",
@@ -364,12 +366,13 @@ func TestHostLinuxSources(t *testing.T) {
 	// how each place is updated: the interpreter's pip (--user for a user site), npm, gem, the OS package manager,
 	// go install for a Go bin directory, cargo for Cargo's
 	for label, want := range map[string]HostFix{
-		"/usr/local (python3.10)":    {Kind: "pip", Command: "/usr/local/bin/python3.10 -m pip install -U"},
-		"~alice/.local (python3.10)": {Kind: "pip", Command: "python3.10 -m pip install --user -U"},
-		"/usr/local":                 {Kind: "npm", Command: "npm update -g"},
-		"/var/lib/gems/3.0.0":        {Kind: "gem", Command: "gem update"},
-		"dpkg":                       {Kind: "apt", Command: "sudo apt-get install --only-upgrade"},
-		"rusttool":                   {Kind: "cargo", Command: "cargo install", Target: "rusttool"},
+		"/usr/local (python3.10)":            {Kind: "pip", Command: "/usr/local/bin/python3.10 -m pip install -U"},
+		"~alice/.local (python3.10)":         {Kind: "pip", Command: "python3.10 -m pip install --user -U"},
+		"/usr/local (npm @scope/tool)":       {Kind: "npm", Command: "npm update -g", Target: "@scope/tool"},
+		"/var/lib/gems/3.0.0":                {Kind: "gem", Command: "gem update"},
+		"/var/lib/gems/3.0.0 (default gems)": {Kind: "gem", Note: "default gems ship with Ruby: update that Ruby (gem update installs a second copy beside them)"},
+		"dpkg":                               {Kind: "apt", Command: "sudo apt-get install --only-upgrade"},
+		"rusttool":                           {Kind: "cargo", Command: "cargo install", Target: "rusttool"},
 	} {
 		if got := inv.Fixes[label]; got != want {
 			t.Errorf("fix for %q: %+v, want %+v", label, got, want)
@@ -461,7 +464,7 @@ func TestHostHomebrew(t *testing.T) {
 	if f := h.inv.Fixes["awscli (formula)"]; f != (HostFix{Kind: "brew", Command: "brew upgrade", Target: "awscli"}) {
 		t.Errorf("awscli: %+v", f)
 	}
-	if f := h.inv.Fixes["linked"]; f.Kind != "brew" || f.Target != "linked" {
+	if f := h.inv.Fixes["linked (formula)"]; f.Kind != "brew" || f.Target != "linked" {
 		t.Errorf("linked: %+v", f)
 	}
 	hasAll(t, h.inv.Entries,

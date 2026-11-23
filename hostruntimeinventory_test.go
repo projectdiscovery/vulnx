@@ -70,8 +70,9 @@ func TestEnrichRuntimeInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), root) || !strings.Contains(string(raw), "example.org/shared") {
-		t.Fatal("runtime locations leaked or identifiers missing from shared inventory")
+	// an executable only the runtime read is named by its path, never as running
+	if !strings.Contains(string(raw), one) || strings.Contains(string(raw), runtimeInventorySource) || !strings.Contains(string(raw), "example.org/shared") {
+		t.Fatal("runtime path missing, running state leaked, or identifiers missing from shared inventory")
 	}
 	private, err := json.Marshal(inv)
 	if err != nil {
