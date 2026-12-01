@@ -1,0 +1,43 @@
+package vulnx
+
+import "testing"
+
+func TestExpandImageVarsOperators(t *testing.T) {
+	vars := map[string]string{"SET": "1.0", "EMPTY": ""}
+	for _, c := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"app:${TAG:?set TAG}", "app:${TAG:?set TAG}", false},
+		{"app:${TAG?set TAG}", "app:${TAG?set TAG}", false},
+		{"app:${SET:?set SET}", "app:1.0", true},
+		{"app:${SET?set SET}", "app:1.0", true},
+		{"app:${EMPTY:?set EMPTY}", "app:${EMPTY:?set EMPTY}", false},
+		{"app:${EMPTY?set EMPTY}", "app:", true},
+		{"app${TAG:+-debug}", "app", true},
+		{"app${SET:+-debug}", "app-debug", true},
+		{"app${EMPTY:+-debug}", "app", true},
+		{"app${EMPTY+-debug}", "app-debug", true},
+		{"app${TAG+-debug}", "app", true},
+		{"app:${TAG:-latest}", "app:latest", true},
+		{"app:${SET:-latest}", "app:1.0", true},
+		{"app:${EMPTY:-latest}", "app:latest", true},
+		{"app:${EMPTY-latest}", "app:", true},
+	} {
+		got, ok := expandImageVars(c.in, vars)
+		if got != c.want || ok != c.ok {
+			t.Errorf("expandImageVars(%q) = %q, %v, want %q, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestComposeImagesRequiredVariable(t *testing.T) {
+	raw := "services:\n  web:\n    image: registry.example.com/app:${TAG:?set TAG}\n"
+	refs, unresolved, err := composeImages([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 0 || len(unresolved) != 1 || unresolved[0] != "registry.example.com/app:${TAG:?set TAG}" {
+		t.Errorf("refs = %v, unresolved = %v, want the reference unresolved", refs, unresolved)
+	}
+}
