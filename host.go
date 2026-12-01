@@ -551,13 +551,20 @@ func linuxPackages(ctx context.Context, root, id, version string) (string, []str
 	if err != nil {
 		return "", nil, fmt.Errorf("OS packages: an RPM database is under %s, and rpm could not read it (%w)", root, err)
 	}
+	entries = rpmQaEntries(ns, distro, out)
+	return "rpm", entries, nil
+}
+
+func rpmQaEntries(ns, distro string, out []byte) []string {
+	var entries []string
 	for _, line := range strings.Split(string(out), "\n") {
 		f := strings.Split(strings.TrimSpace(line), "|")
 		if len(f) != 5 || f[0] == "" || f[0] == "gpg-pubkey" {
 			continue
 		}
 		extra := url.Values{}
-		if f[1] != "" && f[1] != "0" {
+		extra.Set("distro", distro)
+		if f[1] != "" && f[1] != "0" && f[1] != "(none)" {
 			extra.Set("epoch", f[1])
 		}
 		if f[3] != "" && f[3] != "(none)" {
@@ -566,9 +573,9 @@ func linuxPackages(ctx context.Context, root, id, version string) (string, []str
 		if f[4] != "" && f[4] != "(none)" {
 			extra.Set("upstream", f[4])
 		}
-		entries = append(entries, fmt.Sprintf("pkg:rpm/%s/%s@%s%s", ns, f[0], url.PathEscape(f[2]), q(extra)))
+		entries = append(entries, fmt.Sprintf("pkg:rpm/%s/%s@%s?%s", ns, f[0], url.PathEscape(f[2]), extra.Encode()))
 	}
-	return "rpm", entries, nil
+	return entries
 }
 
 type osPackage struct{ name, version, arch, source, sourceVersion string }
