@@ -44,10 +44,14 @@ func expandImageVars(s string, vars map[string]string) (string, bool) {
 			if set {
 				return v
 			}
-			return g[3]
+			return expandOperand(g[3], vars, m, &ok)
 		case "+":
+			if vars == nil {
+				ok = false
+				return m
+			}
 			if set {
-				return g[3]
+				return expandOperand(g[3], vars, m, &ok)
 			}
 			return ""
 		}
@@ -58,6 +62,15 @@ func expandImageVars(s string, vars map[string]string) (string, bool) {
 		return m
 	})
 	return out, ok
+}
+
+func expandOperand(operand string, vars map[string]string, m string, ok *bool) string {
+	out, resolved := expandImageVars(operand, vars)
+	if !resolved {
+		*ok = false
+		return m
+	}
+	return out
 }
 
 // dockerfileLines joins a Dockerfile's continued lines and drops its comments.
