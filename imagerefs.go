@@ -25,16 +25,17 @@ type FolderImage struct {
 // ${NAME:?error}, ${NAME?error}, ${NAME:+alternative}, ${NAME+alternative} or $NAME.
 var imageVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
+var nestedImageVar = regexp.MustCompile(`\$\{[^}]*\$\{`)
+
 // expandImageVars expands the variables in s from vars and the defaults written in s; ok is false when a variable
 // has neither.
 func expandImageVars(s string, vars map[string]string) (string, bool) {
+	if nestedImageVar.MatchString(s) {
+		return s, false
+	}
 	ok := true
 	out := imageVar.ReplaceAllStringFunc(s, func(m string) string {
 		g := imageVar.FindStringSubmatch(m)
-		if strings.Contains(g[3], "${") {
-			ok = false
-			return m
-		}
 		name := g[1] + g[4]
 		v, set := vars[name]
 		set = set && (v != "" || !strings.HasPrefix(g[2], ":"))
