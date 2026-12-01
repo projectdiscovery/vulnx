@@ -483,6 +483,8 @@ func parsePoetryLock(raw []byte) (lockResult, error) {
 	return r, nil
 }
 
+var uvSourceKind = regexp.MustCompile(`^\{\s*([A-Za-z_-]+)\s*=`)
+
 // parseUVLock reads uv.lock: a package from a registry is a release; the project itself (editable or virtual)
 // is left out, and a git, path or URL source is not checked.
 func parseUVLock(raw []byte) (lockResult, error) {
@@ -492,13 +494,13 @@ func parseUVLock(raw []byte) (lockResult, error) {
 	}
 	var r lockResult
 	for _, p := range pkgs {
-		source := p["source"]
+		kind := uvSourceKind.FindStringSubmatch(p["source"])
 		switch {
-		case strings.Contains(source, "editable") || strings.Contains(source, "virtual"):
+		case kind != nil && (kind[1] == "editable" || kind[1] == "virtual"):
 			continue
-		case strings.Contains(source, "git"):
+		case kind != nil && kind[1] == "git":
 			r.skip(p["name"], p["version"], "a git dependency")
-		case strings.Contains(source, "path") || strings.Contains(source, "directory") || strings.Contains(source, "url"):
+		case kind != nil && (kind[1] == "path" || kind[1] == "directory" || kind[1] == "url"):
 			r.skip(p["name"], p["version"], "a URL or local path")
 		case p["name"] != "" && p["version"] != "":
 			r.add(pypiPurl(p["name"], p["version"]))
