@@ -23,6 +23,8 @@ func TestExpandImageVarsOperators(t *testing.T) {
 		{"app:${SET:-latest}", "app:1.0", true},
 		{"app:${EMPTY:-latest}", "app:latest", true},
 		{"app:${EMPTY-latest}", "app:", true},
+		{"app${FLAVOR:+-${TAG}}", "app${FLAVOR:+-${TAG}}", false},
+		{"app${SET:+-${SET}}", "app${SET:+-${SET}}", false},
 	} {
 		got, ok := expandImageVars(c.in, vars)
 		if got != c.want || ok != c.ok {
