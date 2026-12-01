@@ -31,6 +31,10 @@ func expandImageVars(s string, vars map[string]string) (string, bool) {
 	ok := true
 	out := imageVar.ReplaceAllStringFunc(s, func(m string) string {
 		g := imageVar.FindStringSubmatch(m)
+		if strings.Contains(g[3], "${") {
+			ok = false
+			return m
+		}
 		name := g[1] + g[4]
 		v, set := vars[name]
 		set = set && (v != "" || !strings.HasPrefix(g[2], ":"))
