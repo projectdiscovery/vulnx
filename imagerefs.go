@@ -21,8 +21,9 @@ type FolderImage struct {
 	Unresolved bool     `json:"unresolved,omitempty"`
 }
 
-// imageVar is a variable in a Dockerfile or Compose file: ${NAME}, ${NAME:-default}, ${NAME-default} or $NAME.
-var imageVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+// imageVar is a variable in a Dockerfile or Compose file: ${NAME}, ${NAME:-default}, ${NAME-default},
+// ${NAME:?error}, ${NAME?error}, ${NAME:+alternative}, ${NAME+alternative} or $NAME.
+var imageVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
 // expandImageVars expands the variables in s from vars and the defaults written in s; ok is false when a variable
 // has neither.
@@ -31,11 +32,22 @@ func expandImageVars(s string, vars map[string]string) (string, bool) {
 	out := imageVar.ReplaceAllStringFunc(s, func(m string) string {
 		g := imageVar.FindStringSubmatch(m)
 		name := g[1] + g[4]
-		if v, set := vars[name]; set && (v != "" || g[2] != ":-") {
-			return v
-		}
-		if g[2] != "" {
+		v, set := vars[name]
+		set = set && (v != "" || !strings.HasPrefix(g[2], ":"))
+		switch strings.TrimPrefix(g[2], ":") {
+		case "-":
+			if set {
+				return v
+			}
 			return g[3]
+		case "+":
+			if set {
+				return g[3]
+			}
+			return ""
+		}
+		if set {
+			return v
 		}
 		ok = false
 		return m
