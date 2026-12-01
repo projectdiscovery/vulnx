@@ -897,3 +897,17 @@ func TestHostPackageDatabaseCutShort(t *testing.T) {
 		t.Error("apk: a line over the buffer read as the whole database")
 	}
 }
+
+func TestRPMEntriesSkipNoneEpoch(t *testing.T) {
+	out := []byte("curl|(none)|7.76.1-26.el9|x86_64|curl-7.76.1-26.el9.src.rpm\n" +
+		"kernel|3|5.14.0-427.13.1.el9_4|x86_64|(none)\n" +
+		"gpg-pubkey|(none)|3228467c|(none)|(none)\n")
+	got := rpmQaEntries("rocky", "rocky-9", out)
+	want := []string{
+		"pkg:rpm/rocky/curl@7.76.1-26.el9?arch=x86_64&distro=rocky-9&upstream=curl-7.76.1-26.el9.src.rpm",
+		"pkg:rpm/rocky/kernel@5.14.0-427.13.1.el9_4?arch=x86_64&distro=rocky-9&epoch=3",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
