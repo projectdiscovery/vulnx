@@ -25,11 +25,31 @@ func TestExpandImageVarsOperators(t *testing.T) {
 		{"app:${EMPTY-latest}", "app:", true},
 		{"app${FLAVOR:+-${TAG}}", "app${FLAVOR:+-${TAG}}", false},
 		{"app${SET:+-${SET}}", "app${SET:+-${SET}}", false},
+		{"app:${SET:+$SET}", "app:1.0", true},
+		{"app:${TAG:-$SET}", "app:1.0", true},
+		{"app:${TAG:-$MISSING}", "app:${TAG:-$MISSING}", false},
+		{"app:${SET:+$MISSING}", "app:${SET:+$MISSING}", false},
 		{"app${FLAVOR:+${TAG}-$SET}", "app${FLAVOR:+${TAG}-$SET}", false},
 	} {
 		got, ok := expandImageVars(c.in, vars)
 		if got != c.want || ok != c.ok {
 			t.Errorf("expandImageVars(%q) = %q, %v, want %q, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestExpandImageVarsUnknownEnvironment(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"alpine${FLAVOR:+-debug}", "alpine${FLAVOR:+-debug}", false},
+		{"alpine${FLAVOR+-debug}", "alpine${FLAVOR+-debug}", false},
+		{"alpine:${TAG:-3.20}", "alpine:3.20", true},
+	} {
+		got, ok := expandImageVars(c.in, nil)
+		if got != c.want || ok != c.ok {
+			t.Errorf("expandImageVars(%q, nil) = %q, %v, want %q, %v", c.in, got, ok, c.want, c.ok)
 		}
 	}
 }
