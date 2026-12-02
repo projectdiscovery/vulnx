@@ -21,26 +21,56 @@ type FolderImage struct {
 	Unresolved bool     `json:"unresolved,omitempty"`
 }
 
-// imageVar is a variable in a Dockerfile or Compose file: ${NAME}, ${NAME:-default}, ${NAME-default} or $NAME.
-var imageVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+// imageVar is a variable in a Dockerfile or Compose file: ${NAME}, ${NAME:-default}, ${NAME-default},
+// ${NAME:?error}, ${NAME?error}, ${NAME:+alternative}, ${NAME+alternative} or $NAME.
+var imageVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+
+var nestedImageVar = regexp.MustCompile(`\$\{[^}]*\$\{`)
 
 // expandImageVars expands the variables in s from vars and the defaults written in s; ok is false when a variable
 // has neither.
 func expandImageVars(s string, vars map[string]string) (string, bool) {
+	if nestedImageVar.MatchString(s) {
+		return s, false
+	}
 	ok := true
 	out := imageVar.ReplaceAllStringFunc(s, func(m string) string {
 		g := imageVar.FindStringSubmatch(m)
 		name := g[1] + g[4]
-		if v, set := vars[name]; set && (v != "" || g[2] != ":-") {
-			return v
+		v, set := vars[name]
+		set = set && (v != "" || !strings.HasPrefix(g[2], ":"))
+		switch strings.TrimPrefix(g[2], ":") {
+		case "-":
+			if set {
+				return v
+			}
+			return expandOperand(g[3], vars, m, &ok)
+		case "+":
+			if vars == nil {
+				ok = false
+				return m
+			}
+			if set {
+				return expandOperand(g[3], vars, m, &ok)
+			}
+			return ""
 		}
-		if g[2] != "" {
-			return g[3]
+		if set {
+			return v
 		}
 		ok = false
 		return m
 	})
 	return out, ok
+}
+
+func expandOperand(operand string, vars map[string]string, m string, ok *bool) string {
+	out, resolved := expandImageVars(operand, vars)
+	if !resolved {
+		*ok = false
+		return m
+	}
+	return out
 }
 
 // dockerfileLines joins a Dockerfile's continued lines and drops its comments.
