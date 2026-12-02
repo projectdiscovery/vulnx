@@ -7,8 +7,8 @@ require (
 	github.com/logrusorgru/aurora v2.0.3+incompatible
 	github.com/pkg/errors v0.9.1
 	github.com/projectdiscovery/gologger v1.1.77
-	github.com/projectdiscovery/retryablehttp-go v1.3.36
-	github.com/projectdiscovery/utils v0.11.16
+	github.com/projectdiscovery/retryablehttp-go v1.3.37
+	github.com/projectdiscovery/utils v0.11.17
 	github.com/shirou/gopsutil/v4 v4.26.10
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -62,7 +62,7 @@ require (
 	github.com/muesli/reflow v0.3.0 // indirect
 	github.com/muesli/termenv v0.15.3-0.20240618155329-98d742f6907a // indirect
 	github.com/power-devops/perfstat v0.0.0-20260805114148-88456608a4f6 // indirect
-	github.com/projectdiscovery/blackrock v0.0.2 // indirect
+	github.com/projectdiscovery/blackrock v0.0.4 // indirect
 	github.com/projectdiscovery/fastdialer v0.6.3 // indirect
 	github.com/projectdiscovery/hmap v0.0.105 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
