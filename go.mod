@@ -6,9 +6,9 @@ require (
 	github.com/jedib0t/go-pretty/v6 v6.9.3
 	github.com/logrusorgru/aurora v2.0.3+incompatible
 	github.com/pkg/errors v0.9.1
-	github.com/projectdiscovery/gologger v1.1.77
-	github.com/projectdiscovery/retryablehttp-go v1.3.37
-	github.com/projectdiscovery/utils v0.11.17
+	github.com/projectdiscovery/gologger v1.1.78
+	github.com/projectdiscovery/retryablehttp-go v1.3.38
+	github.com/projectdiscovery/utils v0.12.0
 	github.com/shirou/gopsutil/v4 v4.26.10
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -63,11 +63,11 @@ require (
 	github.com/muesli/termenv v0.15.3-0.20240618155329-98d742f6907a // indirect
 	github.com/power-devops/perfstat v0.0.0-20260805114148-88456608a4f6 // indirect
 	github.com/projectdiscovery/blackrock v0.0.4 // indirect
-	github.com/projectdiscovery/fastdialer v0.6.3 // indirect
-	github.com/projectdiscovery/hmap v0.0.105 // indirect
+	github.com/projectdiscovery/fastdialer v0.6.5 // indirect
+	github.com/projectdiscovery/hmap v0.0.106 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
-	github.com/projectdiscovery/networkpolicy v0.1.59 // indirect
-	github.com/projectdiscovery/retryabledns v1.0.119 // indirect
+	github.com/projectdiscovery/networkpolicy v0.1.60 // indirect
+	github.com/projectdiscovery/retryabledns v1.0.121 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
@@ -95,7 +95,7 @@ require (
 	golang.org/x/exp v0.0.0-20250106191152-7588d65b2ba8 // indirect
 	golang.org/x/mod v0.41.0 // indirect
 	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/oauth2 v0.27.0 // indirect
+	golang.org/x/oauth2 v0.30.0 // indirect
 	golang.org/x/sync v0.23.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
