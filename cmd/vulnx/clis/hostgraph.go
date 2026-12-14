@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 )
 
 //go:embed hostgraph.html
@@ -21,7 +22,7 @@ type hostGraph struct {
 	Places  []graphPlace     `json:"places"`
 	Comps   []graphComponent `json:"comps"`
 	Advs    []graphAdvisory  `json:"advs"`
-	Risks   []vulnx.HostRisk `json:"risks"`
+	Risks   []scan.Risk      `json:"risks"`
 }
 
 type graphPlace struct {
@@ -52,7 +53,7 @@ type graphAdvisory struct {
 }
 
 // buildHostGraph joins the scan's findings: a component a binary cannot reach is left out, as the grid leaves it.
-func buildHostGraph(inv vulnx.HostInventory, res vulnx.StackResult, now time.Time) hostGraph {
+func buildHostGraph(inv scan.Inventory, res vulnx.StackResult, now time.Time) hostGraph {
 	g := hostGraph{OS: inv.OS, Date: now.Format("2006-01-02"), Checked: len(inv.Entries), Risks: inv.Risks,
 		Places: []graphPlace{}, Comps: []graphComponent{}, Advs: []graphAdvisory{}}
 	places, advs := map[string]int{}, map[string]int{}
@@ -106,7 +107,7 @@ func buildHostGraph(inv vulnx.HostInventory, res vulnx.StackResult, now time.Tim
 
 // writeHostGraph writes the scan as one self-contained page (no network, nothing uploaded) named
 // vulnx-host-<date>.graph.html in the working directory, replacing the same day's, and returns its absolute path.
-func writeHostGraph(inv vulnx.HostInventory, res vulnx.StackResult) (string, error) {
+func writeHostGraph(inv scan.Inventory, res vulnx.StackResult) (string, error) {
 	// json.Marshal writes < > and & as \u escapes, so the data cannot close its script element
 	data, err := json.Marshal(buildHostGraph(inv, res, time.Now()))
 	if err != nil {

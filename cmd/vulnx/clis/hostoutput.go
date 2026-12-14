@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 )
 
 // writeHostJSON writes a host scan as the stack result with the inventory beside it, or as VEX, or as CSV for -o
 // file.csv (the result's rows: the inventory is no table).
-func writeHostJSON(inv vulnx.HostInventory, res vulnx.StackResult, vex string) error {
+func writeHostJSON(inv scan.Inventory, res vulnx.StackResult, vex string) error {
 	if vex != "" || outputFile != "" && isCSVOutput() {
 		return writeStackOutput(res, vex, 0)
 	}
@@ -30,7 +31,7 @@ func writeHostJSON(inv vulnx.HostInventory, res vulnx.StackResult, vex string) e
 var failOnLevels = []string{"kev", "critical", "high"}
 
 // failsOn is whether a host scan has a finding a program can reach at --fail-on's level or worse.
-func failsOn(level string, inv vulnx.HostInventory, res vulnx.StackResult) bool {
+func failsOn(level string, inv scan.Inventory, res vulnx.StackResult) bool {
 	for _, f := range findings(inv, res) {
 		switch {
 		case level == "kev" && f.tier == tierKEV,
@@ -44,16 +45,16 @@ func failsOn(level string, inv vulnx.HostInventory, res vulnx.StackResult) bool 
 
 // hostJSON is a host scan's full result: the stack result with the inventory beside it (sources, where each
 // component was found, how each place is updated, what was not assessed or read).
-func hostJSON(inv vulnx.HostInventory, res vulnx.StackResult) ([]byte, error) {
+func hostJSON(inv scan.Inventory, res vulnx.StackResult) ([]byte, error) {
 	return json.MarshalIndent(struct {
-		Host vulnx.HostInventory `json:"host"`
+		Host scan.Inventory `json:"host"`
 		vulnx.StackResult
 	}{inv, res}, "", "  ")
 }
 
 // writeHostReportJSON writes the full result as vulnx-host-<date>.json in the working directory, replacing the
 // same day's, and returns its absolute path. A scan printed to the terminal writes it beside what it shows.
-func writeHostReportJSON(inv vulnx.HostInventory, res vulnx.StackResult) (string, error) {
+func writeHostReportJSON(inv scan.Inventory, res vulnx.StackResult) (string, error) {
 	data, err := hostJSON(inv, res)
 	if err != nil {
 		return "", err
@@ -64,7 +65,7 @@ func writeHostReportJSON(inv vulnx.HostInventory, res vulnx.StackResult) (string
 // writeHostSBOM writes the inventory as a CycloneDX SBOM and returns its absolute path. path "auto" names it
 // vulnx-host-<date>.cdx.json in the working directory, replacing the same day's; a path given is never
 // overwritten, as with -o.
-func writeHostSBOM(path string, inv vulnx.HostInventory) (string, error) {
+func writeHostSBOM(path string, inv scan.Inventory) (string, error) {
 	raw, err := inv.CycloneDX(time.Now())
 	if err != nil {
 		return "", err

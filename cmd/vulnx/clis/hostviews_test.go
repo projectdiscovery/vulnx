@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 )
 
@@ -13,13 +14,13 @@ import (
 // lists what was not assessed by source.
 func TestRenderHostText(t *testing.T) {
 	net1, net2 := "pkg:golang/golang.org/x/net@v0.7.0", "pkg:golang/golang.org/x/net@v0.15.0"
-	inv := vulnx.HostInventory{
+	inv := scan.Inventory{
 		OS:      "macOS 26.4",
 		Entries: []string{net1, net2, "pkg:pypi/requests@2.31.0"},
 		FoundIn: map[string][]string{net1: {"caddy"}, net2: {"act", "gh"}, "pkg:pypi/requests@2.31.0": {"/opt/homebrew"}},
-		Sources: []vulnx.HostSource{{Name: "go binaries", Sent: 2, Detail: "3 binaries"}, {Name: "python", Sent: 1, Detail: "1 site-packages dir"},
+		Sources: []scan.Source{{Name: "go binaries", Sent: 2, Detail: "3 binaries"}, {Name: "python", Sent: 1, Detail: "1 site-packages dir"},
 			{Name: "homebrew", NotAssessed: 1, Detail: "1 formula"}},
-		NotAssessed: []vulnx.HostComponent{{Name: "cairo", Version: "1.18.4", Source: "homebrew"}},
+		NotAssessed: []scan.Component{{Name: "cairo", Version: "1.18.4", Source: "homebrew"}},
 		NotRead:     []string{"virtualenvs"},
 	}
 	res := vulnx.StackResult{
@@ -54,7 +55,7 @@ func TestRenderHostText(t *testing.T) {
 // affected function, and drops a binary that links none from the places to update.
 func TestRenderHostReachability(t *testing.T) {
 	gone, part, open := "pkg:golang/github.com/a/b@v1.0.0", "pkg:golang/golang.org/x/net@v0.7.0", "pkg:golang/github.com/c/d@v2.0.0"
-	inv := vulnx.HostInventory{OS: "macOS 26.4", Entries: []string{gone, part, open},
+	inv := scan.Inventory{OS: "macOS 26.4", Entries: []string{gone, part, open},
 		FoundIn: map[string][]string{gone: {"tool1"}, part: {"caddy", "act"}, open: {"tool2", "tool3"}}}
 	res := vulnx.StackResult{
 		Summary: vulnx.StackSummary{Packages: 2, Affected: 2},
@@ -93,7 +94,7 @@ func TestRenderHostReachability(t *testing.T) {
 
 // TestRenderHostTextColorAligns pads the sources header before coloring it, so it lines up with its rows.
 func TestRenderHostTextColorAligns(t *testing.T) {
-	inv := vulnx.HostInventory{OS: "macOS", Sources: []vulnx.HostSource{{Name: "python", Sent: 1, Detail: "1 dir"}}}
+	inv := scan.Inventory{OS: "macOS", Sources: []scan.Source{{Name: "python", Sent: 1, Detail: "1 dir"}}}
 	out := renderHostText(inv, vulnx.StackResult{}, false, renderer.DefaultColorConfig())
 	plain := regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(out, "")
 	if !strings.Contains(plain, "  SOURCE          CHECKED   NOT CHECKED  READ FROM\n") {

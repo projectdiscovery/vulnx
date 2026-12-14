@@ -16,6 +16,7 @@ import (
 	"github.com/projectdiscovery/gologger/levels"
 	"github.com/projectdiscovery/gologger/writer"
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/internal/termtext"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 	"golang.org/x/term"
@@ -45,7 +46,7 @@ func fit(s string, n int) string {
 
 // renderHostText is a host scan for a person: what was read, the components to fix first, and what was not
 // checked. --json has every row.
-func renderHostText(inv vulnx.HostInventory, res vulnx.StackResult, all bool, c *renderer.ColorConfig) string {
+func renderHostText(inv scan.Inventory, res vulnx.StackResult, all bool, c *renderer.ColorConfig) string {
 	var b strings.Builder
 	title := func(t string) { b.WriteString("\n" + c.Colorize(t, renderer.Bold+renderer.BrightWhite) + "\n") }
 	dim := func(t string) string { return c.Colorize(t, renderer.Gray) }
@@ -348,7 +349,7 @@ func reachabilityLine(res vulnx.StackResult) string {
 var hostViews = []string{"grid", "actions", "brief", "programs", "details", "markdown"}
 
 // renderHost renders a host scan in one of hostViews.
-func renderHost(view string, inv vulnx.HostInventory, res vulnx.StackResult, elapsed time.Duration, all bool, c *renderer.ColorConfig) string {
+func renderHost(view string, inv scan.Inventory, res vulnx.StackResult, elapsed time.Duration, all bool, c *renderer.ColorConfig) string {
 	switch view {
 	case "brief":
 		return renderHostBrief(inv, res, c)
@@ -418,7 +419,7 @@ func init() {
 }
 
 // headline is a host scan's first line: what was checked and what needs doing.
-func headline(inv vulnx.HostInventory, res vulnx.StackResult, fs []finding) string {
+func headline(inv scan.Inventory, res vulnx.StackResult, fs []finding) string {
 	kev := 0
 	for _, f := range fs {
 		if f.tier == tierKEV {
@@ -454,7 +455,7 @@ func wrapWords(words []string, first, rest string, width int) []string {
 const hostWidth = 110
 
 // renderHostActions is the updates to make, most urgent first, as commands where one exists.
-func renderHostActions(inv vulnx.HostInventory, res vulnx.StackResult, all bool, c *renderer.ColorConfig) string {
+func renderHostActions(inv scan.Inventory, res vulnx.StackResult, all bool, c *renderer.ColorConfig) string {
 	var b strings.Builder
 	dim := func(t string) string { return c.Colorize(t, renderer.Gray) }
 	fs := findings(inv, res)
@@ -526,7 +527,7 @@ func renderHostActions(inv vulnx.HostInventory, res vulnx.StackResult, all bool,
 }
 
 // notCheckedText counts what was read but could not be checked, by source.
-func notCheckedText(inv vulnx.HostInventory) string {
+func notCheckedText(inv scan.Inventory) string {
 	if len(inv.NotAssessed) == 0 {
 		return "nothing (every component read has an exact identifier)"
 	}
@@ -545,7 +546,7 @@ var briefNouns = map[string][2]string{
 
 // renderHostBrief is a few lines: what was checked and, per tier, what the updates are: Software Update and the
 // applications by name, everything else counted by kind.
-func renderHostBrief(inv vulnx.HostInventory, res vulnx.StackResult, c *renderer.ColorConfig) string {
+func renderHostBrief(inv scan.Inventory, res vulnx.StackResult, c *renderer.ColorConfig) string {
 	var b strings.Builder
 	fs := findings(inv, res)
 	b.WriteString(c.Colorize(headline(inv, res, fs), renderer.Bold+renderer.BrightWhite) + "\n")
@@ -586,7 +587,7 @@ func renderHostBrief(inv vulnx.HostInventory, res vulnx.StackResult, c *renderer
 }
 
 // renderHostPrograms lists, per program or directory, how to update it and what it carries, most urgent first.
-func renderHostPrograms(inv vulnx.HostInventory, res vulnx.StackResult, all bool, c *renderer.ColorConfig) string {
+func renderHostPrograms(inv scan.Inventory, res vulnx.StackResult, all bool, c *renderer.ColorConfig) string {
 	var b strings.Builder
 	dim := func(t string) string { return c.Colorize(t, renderer.Gray) }
 	fs := findings(inv, res)
@@ -647,7 +648,7 @@ func renderHostPrograms(inv vulnx.HostInventory, res vulnx.StackResult, all bool
 }
 
 // renderHostMarkdown is the action view as a Markdown checklist, to paste into an issue or a chat.
-func renderHostMarkdown(inv vulnx.HostInventory, res vulnx.StackResult) string {
+func renderHostMarkdown(inv scan.Inventory, res vulnx.StackResult) string {
 	var b strings.Builder
 	fs := findings(inv, res)
 	fmt.Fprintf(&b, "## Host scan: %s\n\n", headline(inv, res, fs))

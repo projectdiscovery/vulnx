@@ -16,6 +16,7 @@ import (
 
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/internal/termtext"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 )
@@ -41,7 +42,7 @@ func runFolderScan(ctx context.Context, dir string, show int) (failed bool, err 
 	}
 	start := time.Now()
 	hostProgress("Reading " + dir + " ...")
-	inv, err := vulnx.FolderEntries(ctx, dir, vulnx.FolderOptions{NoIgnore: scanNoIgnore})
+	inv, err := scan.Folder(ctx, dir, scan.FolderOptions{NoIgnore: scanNoIgnore})
 	if err != nil {
 		hostProgress("")
 		return false, fmt.Errorf("failed to read %s: %w", dir, err)
@@ -93,7 +94,7 @@ func runFolderScan(ctx context.Context, dir string, show int) (failed bool, err 
 
 // checkInventory checks what a folder holds as --host checks a machine: a part at a time, with each Go advisory's
 // affected functions, then the full CVE lists --full and --vex ask for and which programs reach affected code.
-func checkInventory(ctx context.Context, inv vulnx.HostInventory) (vulnx.StackResult, error) {
+func checkInventory(ctx context.Context, inv scan.Inventory) (vulnx.StackResult, error) {
 	hostProgress(fmt.Sprintf("Checking %s packages ...", formatNumber(len(inv.Entries))))
 	res, err := vulnxClient.CheckManyWith(ctx, inv.Entries, vulnx.CheckOptions{Functions: true, Compact: true, Progress: func(done, total int) {
 		if done < total {
@@ -109,7 +110,7 @@ func checkInventory(ctx context.Context, inv vulnx.HostInventory) (vulnx.StackRe
 			return res, err
 		}
 	}
-	vulnx.DropOtherSchemes(&res)
+	scan.DropOtherSchemes(&res)
 	hostProgress("Checking which Go programs reach affected code ...")
 	inv.MarkReachability(&res)
 	return res, nil
@@ -117,7 +118,7 @@ func checkInventory(ctx context.Context, inv vulnx.HostInventory) (vulnx.StackRe
 
 // folderSBOM writes the folder's SBOM where --sbom names it (vulnx-folder-<date>.cdx.json for a bare --sbom), or,
 // for --report alone, to a temporary file that cleanup removes.
-func folderSBOM(inv vulnx.HostInventory) (path string, cleanup func(), err error) {
+func folderSBOM(inv scan.Inventory) (path string, cleanup func(), err error) {
 	cleanup = func() {}
 	switch scanSBOM {
 	case "":
@@ -156,9 +157,9 @@ func folderSBOM(inv vulnx.HostInventory) (path string, cleanup func(), err error
 }
 
 // folderJSON is a folder scan as the stack result with what the folder holds beside it.
-func folderJSON(inv vulnx.HostInventory, res vulnx.StackResult) ([]byte, error) {
+func folderJSON(inv scan.Inventory, res vulnx.StackResult) ([]byte, error) {
 	return json.MarshalIndent(struct {
-		Folder vulnx.HostInventory `json:"folder"`
+		Folder scan.Inventory `json:"folder"`
 		vulnx.StackResult
 	}{inv, res}, "", "  ")
 }
@@ -166,7 +167,7 @@ func folderJSON(inv vulnx.HostInventory, res vulnx.StackResult) ([]byte, error) 
 // renderFolder is a folder scan's text output: the host grid with a row per source (a lockfile by its path,
 // installed packages by kind, Go and Rust programs), what was not checked or not counted and what was scanned,
 // then each package with its CVEs.
-func renderFolder(inv vulnx.HostInventory, res vulnx.StackResult, from scanSource, show int, c *renderer.ColorConfig) string {
+func renderFolder(inv scan.Inventory, res vulnx.StackResult, from scanSource, show int, c *renderer.ColorConfig) string {
 	var b strings.Builder
 	dim := func(t string) string { return c.Colorize(t, renderer.Gray) }
 	rows, total, n := hostGrid(inv, res)
@@ -184,7 +185,7 @@ func renderFolder(inv vulnx.HostInventory, res vulnx.StackResult, from scanSourc
 			deps.Sources = append(deps.Sources, src)
 		}
 	}
-	var images []vulnx.HostComponent
+	var images []scan.Component
 	for _, na := range inv.NotAssessed {
 		if na.Source == imagesSource {
 			images = append(images, na)
@@ -209,7 +210,7 @@ func renderFolder(inv vulnx.HostInventory, res vulnx.StackResult, from scanSourc
 		b.WriteString(dim(hostLabel("Not checked")+"Go reachability: the API does not serve affected functions yet") + "\n")
 	}
 	for _, why := range inv.NotRead {
-		if why != vulnx.FolderNotRead {
+		if why != scan.FolderNotRead {
 			b.WriteString(dim(hostLabel("Not read")+termtext.Clean(why)) + "\n")
 		}
 	}
@@ -274,7 +275,7 @@ const imagesShown = 6
 
 // imagesLine says which images the folder names, unscanned: each reference once, by the first file that names
 // it, and how to scan them.
-func imagesLine(images []vulnx.FolderImage, c *renderer.ColorConfig) string {
+func imagesLine(images []scan.Image, c *renderer.ColorConfig) string {
 	var parts, open []string
 	shown, resolved := 0, 0
 	for i, im := range images {
@@ -315,10 +316,10 @@ func imagesLine(images []vulnx.FolderImage, c *renderer.ColorConfig) string {
 // scanFolderImages has SecurityContext pull and scan each image the folder names, imageScanParallel at a time:
 // an image scanned is a source of its own ("image debian:12-slim") with its packages in the result; one that
 // could not be (private, missing, unresolved) is listed as not checked with why. Only image names are sent.
-func scanFolderImages(ctx context.Context, inv *vulnx.HostInventory, res *vulnx.StackResult) {
+func scanFolderImages(ctx context.Context, inv *scan.Inventory, res *vulnx.StackResult) {
 	var refs []string
 	notChecked := func(ref, why string) {
-		inv.NotAssessed = append(inv.NotAssessed, vulnx.HostComponent{Name: ref, Source: imagesSource, Reason: why})
+		inv.NotAssessed = append(inv.NotAssessed, scan.Component{Name: ref, Source: imagesSource, Reason: why})
 	}
 	for _, im := range inv.Images {
 		if im.Unresolved {
@@ -371,10 +372,10 @@ func scanFolderImages(ctx context.Context, inv *vulnx.HostInventory, res *vulnx.
 			inv.Entries = append(inv.Entries, it.Input)
 			inv.EntrySource[it.Input] = name
 		}
-		inv.Sources = append(inv.Sources, vulnx.HostSource{Name: name, Sent: len(results[i].Items)})
+		inv.Sources = append(inv.Sources, scan.Source{Name: name, Sent: len(results[i].Items)})
 		vulnx.MergeResults(res, results[i])
 	}
 	if n := failed + len(inv.Images) - len(refs); n > 0 {
-		inv.Sources = append(inv.Sources, vulnx.HostSource{Name: imagesSource, NotAssessed: n})
+		inv.Sources = append(inv.Sources, scan.Source{Name: imagesSource, NotAssessed: n})
 	}
 }

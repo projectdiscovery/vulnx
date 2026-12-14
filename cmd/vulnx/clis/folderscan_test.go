@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 )
 
@@ -95,7 +96,7 @@ func TestRenderFolder(t *testing.T) {
 	t.Cleanup(func() { vulnxClient, scanShowAll = saved, false })
 	vulnxClient = client
 	dir := folderFixture(t)
-	inv, err := vulnx.FolderEntries(t.Context(), dir, vulnx.FolderOptions{})
+	inv, err := scan.Folder(t.Context(), dir, scan.FolderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +247,7 @@ func TestFolderImages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inv, err := vulnx.FolderEntries(t.Context(), dir, vulnx.FolderOptions{})
+	inv, err := scan.Folder(t.Context(), dir, scan.FolderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

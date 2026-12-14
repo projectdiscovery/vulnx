@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 )
 
@@ -40,9 +41,9 @@ func TestWriteHostReportJSON(t *testing.T) {
 	}
 	var doc struct {
 		Host struct {
-			OS          string                   `json:"os"`
-			Fixes       map[string]vulnx.HostFix `json:"fixes"`
-			NotAssessed []vulnx.HostComponent    `json:"not_assessed"`
+			OS          string              `json:"os"`
+			Fixes       map[string]scan.Fix `json:"fixes"`
+			NotAssessed []scan.Component    `json:"not_assessed"`
 		} `json:"host"`
 		Items []vulnx.StackItem `json:"items"`
 	}
@@ -67,14 +68,14 @@ func TestHostRuntimeLocalOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inv.Runtime = &vulnx.HostRuntime{Status: "partial", Scope: "test-visible sockets", Endpoints: []vulnx.HostEndpoint{{Protocol: "tcp", Family: "ipv4", Address: "127.0.0.1", Port: 1234, State: "listening", Owners: []int{42}}}, Processes: []vulnx.HostProcess{{PID: 42, Executable: "/runtime-only-secret-path", Inventory: "unassessed", Installations: []vulnx.HostRuntimeInstallation{{Place: "containing app", Path: "/runtime-only-container", Relation: "contained_in"}}}}, Gaps: []vulnx.HostRuntimeGap{{Stage: "process", PID: 43, Reason: "permission denied"}}}
+	inv.Runtime = &scan.Runtime{Status: "partial", Scope: "test-visible sockets", Endpoints: []scan.Endpoint{{Protocol: "tcp", Family: "ipv4", Address: "127.0.0.1", Port: 1234, State: "listening", Owners: []int{42}}}, Processes: []scan.Process{{PID: 42, Executable: "/runtime-only-secret-path", Inventory: "unassessed", Installations: []scan.RuntimeInstallation{{Place: "containing app", Path: "/runtime-only-container", Relation: "contained_in"}}}}, Gaps: []scan.RuntimeGap{{Stage: "process", PID: 43, Reason: "permission denied"}}}
 	raw, err := hostJSON(inv, res)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var doc struct {
 		Host struct {
-			Runtime *vulnx.HostRuntime `json:"runtime"`
+			Runtime *scan.Runtime `json:"runtime"`
 		} `json:"host"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {

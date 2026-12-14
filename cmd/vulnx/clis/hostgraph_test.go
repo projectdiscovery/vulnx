@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 )
 
 func TestBuildHostGraph(t *testing.T) {
-	inv := vulnx.HostInventory{OS: "macOS 26.4", Entries: []string{"pkg:npm/a@1.0.0", "pkg:npm/b@2.0.0", "pkg:npm/c@3.0.0"},
+	inv := scan.Inventory{OS: "macOS 26.4", Entries: []string{"pkg:npm/a@1.0.0", "pkg:npm/b@2.0.0", "pkg:npm/c@3.0.0"},
 		EntrySource: map[string]string{"pkg:npm/a@1.0.0": "npm", "pkg:npm/b@2.0.0": "applications"},
 		FoundIn:     map[string][]string{"pkg:npm/a@1.0.0": {"App.app", "~/.nvm"}, "pkg:npm/b@2.0.0": {"App.app"}},
-		Fixes:       map[string]vulnx.HostFix{"App.app": {Kind: "app", Note: "update App"}, "~/.nvm": {Kind: "npm", Command: "npm update -g"}},
+		Fixes:       map[string]scan.Fix{"App.app": {Kind: "app", Note: "update App"}, "~/.nvm": {Kind: "npm", Command: "npm update -g"}},
 		Paths:       map[string]string{"App.app": "/Applications/App.app"}}
 	res := vulnx.StackResult{Items: []vulnx.StackItem{
 		{Input: "pkg:npm/a@1.0.0", Status: "affected", WorstSeverity: "critical", FixedVersion: "1.2.0",

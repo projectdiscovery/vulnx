@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 )
 
@@ -52,17 +52,17 @@ func TestRenderHostGridColors(t *testing.T) {
 
 func TestAgentSetup(t *testing.T) {
 	c := renderer.NoColorConfig()
-	if got := agentSetup(vulnx.HostInventory{}, c); got != "" {
+	if got := agentSetup(scan.Inventory{}, c); got != "" {
 		t.Fatalf("nothing read: %q", got)
 	}
-	inv := vulnx.HostInventory{AgentSurface: []vulnx.HostAgentItem{{Kind: "extension"}, {Kind: "extension"}, {Kind: "skill"}, {Kind: "mcp_server"}}}
+	inv := scan.Inventory{AgentSurface: []scan.AgentItem{{Kind: "extension"}, {Kind: "extension"}, {Kind: "skill"}, {Kind: "mcp_server"}}}
 	if got, want := agentSetup(inv, c), "  Agent setup    2 editor extensions · 1 skill · 1 MCP server · no risky setup found\n"; got != want {
 		t.Fatalf("got %q", got)
 	}
-	inv.Risks = []vulnx.HostRisk{{Risk: "unpinned", Kind: "mcp_server", Name: "files"}, {Risk: "unpinned", Kind: "mcp_server", Name: "files"},
+	inv.Risks = []scan.Risk{{Risk: "unpinned", Kind: "mcp_server", Name: "files"}, {Risk: "unpinned", Kind: "mcp_server", Name: "files"},
 		{Risk: "unpinned", Kind: "mcp_server", Name: "web"}, {Risk: "lookalike", Kind: "extension", Name: "evil.python"}}
-	inv.Risks = append(inv.Risks, vulnx.HostRisk{Risk: "pickle_format", Kind: "model", Name: "llama"}, vulnx.HostRisk{Risk: "pipe_to_shell", Kind: "skill", Name: "slack-cli"},
-		vulnx.HostRisk{Risk: "pipe_to_shell", Kind: "skill", Name: "origin"}, vulnx.HostRisk{Risk: "plaintext", Kind: "mcp_server", Name: "pulse"})
+	inv.Risks = append(inv.Risks, scan.Risk{Risk: "pickle_format", Kind: "model", Name: "llama"}, scan.Risk{Risk: "pipe_to_shell", Kind: "skill", Name: "slack-cli"},
+		scan.Risk{Risk: "pipe_to_shell", Kind: "skill", Name: "origin"}, scan.Risk{Risk: "plaintext", Kind: "mcp_server", Name: "pulse"})
 	want := "  Agent setup    2 editor extensions · 1 skill · 1 MCP server\n" +
 		"                 ! 1 extension is named like a well-known extension from another publisher: evil.python\n" +
 		"                 ! 2 skills download and run code: slack-cli, origin\n" +

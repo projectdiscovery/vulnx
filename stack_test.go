@@ -648,3 +648,30 @@ func TestPollRetryQuiet(t *testing.T) {
 		t.Errorf("logged %q", logs.lines)
 	}
 }
+
+func TestWithUpstream(t *testing.T) {
+	cases := []struct {
+		purl  string
+		props map[string]string
+		want  string
+	}{
+		{"pkg:deb/debian/libc6@2.36-9%2Bdeb12u14?arch=arm64&distro=debian-12.15",
+			map[string]string{"SrcName": "glibc", "SrcVersion": "2.36", "SrcRelease": "9+deb12u14"},
+			"pkg:deb/debian/libc6@2.36-9%2Bdeb12u14?arch=arm64&distro=debian-12.15&upstream=glibc%402.36-9%2Bdeb12u14"},
+		{"pkg:deb/debian/zlib1g@1.2.13.dfsg-1?distro=debian-12&epoch=1",
+			map[string]string{"SrcName": "zlib", "SrcEpoch": "1", "SrcVersion": "1.2.13.dfsg", "SrcRelease": "1"},
+			"pkg:deb/debian/zlib1g@1.2.13.dfsg-1?distro=debian-12&epoch=1&upstream=zlib%401%3A1.2.13.dfsg-1"},
+		{"pkg:rpm/rocky/curl@7.76.1-26.el9?distro=rocky-9",
+			map[string]string{"SrcName": "curl", "SrcVersion": "7.76.1", "SrcRelease": "26.el9"},
+			"pkg:rpm/rocky/curl@7.76.1-26.el9?distro=rocky-9&upstream=curl-7.76.1-26.el9.src.rpm"},
+		{"pkg:apk/alpine/libcrypto3@3.1.8-r0?distro=alpine-3.19", map[string]string{"SrcName": "openssl"},
+			"pkg:apk/alpine/libcrypto3@3.1.8-r0?distro=alpine-3.19&upstream=openssl"},
+		{"pkg:deb/debian/x@1?upstream=y", map[string]string{"SrcName": "z"}, "pkg:deb/debian/x@1?upstream=y"},
+		{"pkg:npm/a@1", map[string]string{"SrcName": "z"}, "pkg:npm/a@1"},
+	}
+	for _, c := range cases {
+		if got := withUpstream(c.purl, c.props); got != c.want {
+			t.Errorf("%s:\n got  %s\n want %s", c.purl, got, c.want)
+		}
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 	"github.com/spf13/pflag"
 )
@@ -95,10 +96,10 @@ func runHostScan(ctx context.Context) (failed bool, err error) {
 
 // checkHost reads the host and checks what it read: every component's verdict, editor extensions against the
 // marketplaces' removals, and which Go programs reach affected code.
-func checkHost(ctx context.Context, root string) (vulnx.HostInventory, vulnx.StackResult, error) {
+func checkHost(ctx context.Context, root string) (scan.Inventory, vulnx.StackResult, error) {
 	var res vulnx.StackResult
 	hostProgress("Reading what is installed ...")
-	inv, err := vulnx.HostEntries(ctx, root)
+	inv, err := scan.Host(ctx, root)
 	if err != nil {
 		return inv, res, fmt.Errorf("failed to read the host: %w", err)
 	}
@@ -127,7 +128,7 @@ func checkHost(ctx context.Context, root string) (vulnx.HostInventory, vulnx.Sta
 			return inv, res, err
 		}
 	}
-	vulnx.DropOtherSchemes(&res)
+	scan.DropOtherSchemes(&res)
 	if len(inv.Extensions) > 0 {
 		hostProgress("Checking editor extensions against marketplace removals ...")
 		ext, checked, err := vulnxClient.CheckExtensions(ctx, inv.Extensions)
@@ -144,7 +145,7 @@ func checkHost(ctx context.Context, root string) (vulnx.HostInventory, vulnx.Sta
 
 // printHostScan prints the chosen view and writes the day's JSON report and the SBOM, then the files --graph and
 // --report ask for. A failed write to stdout fails the scan, as a failed file write does.
-func printHostScan(ctx context.Context, inv vulnx.HostInventory, res vulnx.StackResult, elapsed time.Duration) error {
+func printHostScan(ctx context.Context, inv scan.Inventory, res vulnx.StackResult, elapsed time.Duration) error {
 	c := colorConfig()
 	out := &stdoutText{}
 	out.print(renderHost(scanView, inv, res, elapsed, scanShowAll, c))

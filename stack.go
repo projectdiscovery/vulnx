@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/vulnx/v2/internal/fsread"
 )
 
 // StackAdvisory is one advisory row of a stack item.
@@ -564,7 +565,7 @@ func (c *Client) uploadFile(ctx context.Context, path string, fields map[string]
 }
 
 func (c *Client) uploadInto(ctx context.Context, path string, fields map[string]string, page *stackPage) (string, error) {
-	raw, err := ReadUpload(path)
+	raw, err := fsread.ReadUpload(path)
 	if err != nil {
 		return "", err
 	}

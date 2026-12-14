@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 )
 
 func TestComponentParts(t *testing.T) {
@@ -26,7 +27,7 @@ func TestComponentParts(t *testing.T) {
 
 // hostFixture is a small host scan: macOS with a known exploited CVE, Chrome, two formulae (one reached through its
 // Go binary), a Go tool from ~/go/bin, a pip site with two packages, and a module version no binary reaches.
-func hostFixture() (vulnx.HostInventory, vulnx.StackResult) {
+func hostFixture() (scan.Inventory, vulnx.StackResult) {
 	exploited := func(sev string, known, poc bool) []vulnx.StackAdvisory {
 		var rows []vulnx.StackAdvisory
 		raw := fmt.Sprintf(`[{"advisory_id": "A", "severity": %q, "exploitation": {"known_exploited": %v, "public_exploit": %v}}]`, sev, known, poc)
@@ -35,7 +36,7 @@ func hostFixture() (vulnx.HostInventory, vulnx.StackResult) {
 		}
 		return rows
 	}
-	inv := vulnx.HostInventory{
+	inv := scan.Inventory{
 		OS:      "macOS 26.4",
 		Entries: make([]string, 9),
 		FoundIn: map[string][]string{
@@ -47,7 +48,7 @@ func hostFixture() (vulnx.HostInventory, vulnx.StackResult) {
 			"pkg:pypi/wheel@0.41.2":              {"/opt/homebrew (python3.12)"},
 			"pkg:golang/github.com/a/b@v1.0.0":   {"caddy"},
 		},
-		Fixes: map[string]vulnx.HostFix{
+		Fixes: map[string]scan.Fix{
 			"macOS":                      {Kind: "macos", Note: "Software Update (softwareupdate --install --all)"},
 			"Google Chrome.app":          {Kind: "app", Target: "Google Chrome", Note: "update Google Chrome"},
 			"php (formula)":              {Kind: "brew", Command: "brew upgrade", Target: "php"},
@@ -55,14 +56,14 @@ func hostFixture() (vulnx.HostInventory, vulnx.StackResult) {
 			"air":                        {Kind: "go-install", Command: "go install", Target: "github.com/air-verse/air@latest"},
 			"/opt/homebrew (python3.12)": {Kind: "pip", Command: "/opt/homebrew/bin/python3.12 -m pip install -U"},
 		},
-		Sources: []vulnx.HostSource{{Name: "macOS", Sent: 1}, {Name: "python", Sent: 2}, {Name: "go binaries", Sent: 2},
+		Sources: []scan.Source{{Name: "macOS", Sent: 1}, {Name: "python", Sent: 2}, {Name: "go binaries", Sent: 2},
 			{Name: "rust binaries"}, {Name: "homebrew", Sent: 1, NotAssessed: 1}, {Name: "applications", Sent: 3}},
 		EntrySource: map[string]string{
 			"cpe:2.3:o:apple:macos:26.4": "macOS", "cpe:2.3:a:google:chrome:1.0:*": "applications", "cpe:2.3:a:php:php:8.5.2:*": "homebrew",
 			"pkg:golang/golang.org/x/net@v0.7.0": "go binaries", "pkg:golang/github.com/a/b@v1.0.0": "go binaries",
 			"pkg:pypi/lxml@4.9.3": "python", "pkg:pypi/wheel@0.41.2": "python",
 		},
-		NotAssessed: []vulnx.HostComponent{{Name: "cairo", Version: "1.18.4", Source: "homebrew"}},
+		NotAssessed: []scan.Component{{Name: "cairo", Version: "1.18.4", Source: "homebrew"}},
 	}
 	res := vulnx.StackResult{Summary: vulnx.StackSummary{Affected: 7}, Items: []vulnx.StackItem{
 		{Input: "cpe:2.3:o:apple:macos:26.4", Status: "affected", WorstSeverity: "critical", FixedVersion: "26.7.3", AdvisoryRows: exploited("critical", true, true)},
@@ -102,11 +103,11 @@ func TestHostActions(t *testing.T) {
 
 // TestHostActionLine quotes what a command names, so a name read from disk is one word to the shell.
 func TestHostActionLine(t *testing.T) {
-	a := hostAction{fix: vulnx.HostFix{Kind: "brew", Command: "brew upgrade"}, targets: []string{"php", "x; rm -rf ~", "it's"}}
+	a := hostAction{fix: scan.Fix{Kind: "brew", Command: "brew upgrade"}, targets: []string{"php", "x; rm -rf ~", "it's"}}
 	if got := a.line(); got != `brew upgrade php 'x; rm -rf ~' 'it'\''s'` {
 		t.Errorf("%s", got)
 	}
-	note := hostAction{fix: vulnx.HostFix{Kind: "app", Note: "update Evil\x1b[31m"}}
+	note := hostAction{fix: scan.Fix{Kind: "app", Note: "update Evil\x1b[31m"}}
 	if got := note.line(); got != "update Evil[31m" {
 		t.Errorf("%q", got)
 	}

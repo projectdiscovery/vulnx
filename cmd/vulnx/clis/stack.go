@@ -20,6 +20,7 @@ import (
 	"github.com/projectdiscovery/gologger"
 	fileutil "github.com/projectdiscovery/utils/file"
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/fsread"
 	"github.com/projectdiscovery/vulnx/v2/internal/termtext"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 	"github.com/spf13/cobra"
@@ -210,7 +211,7 @@ func runStackScan(ctx context.Context, args []string, show int) error {
 		return writeChecked(ctx, res, show)
 	}
 	// a JSON SBOM is read here and checked as a list (one request, answered at once)
-	if raw, err := vulnx.ReadUpload(args[0]); err == nil {
+	if raw, err := fsread.ReadUpload(args[0]); err == nil {
 		if entries, format, ok := vulnx.SBOMEntries(raw); ok {
 			if len(entries) == 0 {
 				return fmt.Errorf("%s is a %s SBOM with no component that has a purl or CPE", args[0], format)
