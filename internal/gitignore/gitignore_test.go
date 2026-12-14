@@ -17,7 +17,7 @@ docs/**/*.md
 a/**
 file[0-9].txt
 \#hash
-`+"trailing\\ \n"))
+`+"trailing\\ \n"), false)
 	for _, c := range []struct {
 		path  string
 		dir   bool
@@ -53,7 +53,7 @@ file[0-9].txt
 
 // TestIgnoreCRLF reads an ignore file with Windows line endings as the same patterns.
 func TestIgnoreCRLF(t *testing.T) {
-	f := parseIgnore("/r", []byte("*.log\r\n!keep.log\r\nbuild/\r\n"))
+	f := parseIgnore("/r", []byte("*.log\r\n!keep.log\r\nbuild/\r\n"), false)
 	for path, want := range map[string]bool{"a.log": true, "keep.log": false, "build": true} {
 		if _, excluded := f.match("/r/"+path, path == "build"); excluded != want {
 			t.Errorf("%s: %v", path, excluded)

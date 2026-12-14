@@ -140,7 +140,7 @@ func TestNewestVersion(t *testing.T) {
 	for _, v := range []string{"2.1.9", "2.1.10", "2.0.99", "tmp", "2.1.10.partial"} {
 		writeFile(t, root, v+"/x", "")
 	}
-	if got := newestVersion(root); got != "2.1.10" {
+	if got := newestVersion(rootFS{}, root); got != "2.1.10" {
 		t.Fatalf("got %q", got)
 	}
 }

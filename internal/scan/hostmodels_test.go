@@ -53,7 +53,7 @@ func TestPickleImports(t *testing.T) {
 		imports string
 	}{"plain.pt": {true, ""}, "system.pt": {true, "posix.system"}, "eval.pkl": {true, "builtins.eval"}, "bare.pkl": {true, "os.system"},
 		"weights.bin": {false, ""}, "empty.pt": {false, ""}, "missing.pt": {false, ""}} {
-		pickle, imports := pickleImports(filepath.Join(root, name))
+		pickle, imports := pickleImports(rootFS{}, filepath.Join(root, name))
 		if pickle != want.pickle || imports != want.imports {
 			t.Errorf("%s: got %v %q, want %v %q", name, pickle, imports, want.pickle, want.imports)
 		}

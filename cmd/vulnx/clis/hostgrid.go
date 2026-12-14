@@ -160,7 +160,7 @@ func renderGrid(b *strings.Builder, kind string, rows []gridRow, total gridRow, 
 	b.WriteString("  " + dim(fmt.Sprintf("%-*s  %-11s  %-11s  %-11s  %-11s  %9s  %8s", width, kind, "CRITICAL", "HIGH", "MEDIUM", "LOW",
 		"EXPLOITED", "CHECKED")) + "\n")
 	line := func(r gridRow, bars bool) {
-		fmt.Fprintf(b, "  %-*s", width, termtext.Clean(r.Name))
+		fmt.Fprintf(b, "  %-*s", width, termtext.Line(r.Name))
 		for i, v := range r.Severity {
 			if bars {
 				b.WriteString("  " + cell(v, gridSeverities[i]))

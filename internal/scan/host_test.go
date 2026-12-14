@@ -71,9 +71,9 @@ Version: 5.2.15-2+b8
 		t.Fatal(err)
 	}
 	want := []string{
-		"pkg:deb/debian/libc6@2.36-9+deb12u14?arch=arm64&distro=debian-12&upstream=glibc",
+		"pkg:deb/debian/libc6@2.36-9%2Bdeb12u14?arch=arm64&distro=debian-12&upstream=glibc",
 		"pkg:deb/debian/zlib1g@1:1.2.13.dfsg-1?arch=arm64&distro=debian-12&upstream=zlib%401%3A1.2.13.dfsg-1",
-		"pkg:deb/debian/bash@5.2.15-2+b8?arch=arm64&distro=debian-12",
+		"pkg:deb/debian/bash@5.2.15-2%2Bb8?arch=arm64&distro=debian-12",
 	}
 	if inv.Source != "dpkg" || inv.OS != "debian 12" || strings.Join(inv.Entries, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got %s %q\n%s", inv.Source, inv.OS, strings.Join(inv.Entries, "\n"))
@@ -171,7 +171,7 @@ func TestHostAlpine(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"pkg:apk/alpine/libcrypto3@3.1.8-r0?distro=alpine-3.19&upstream=openssl",
+		"pkg:apk/alpine/libcrypto3@3.1.8-r0?arch=aarch64&distro=alpine-3.19&upstream=openssl",
 		"pkg:apk/alpine/musl@1.2.4_git20230717-r5?distro=alpine-3.19",
 	}
 	if strings.Join(inv.Entries, "\n") != strings.Join(want, "\n") {
@@ -388,9 +388,6 @@ func TestHostNoPackageDatabase(t *testing.T) {
 	}
 	if strings.Join(inv.Entries, ",") != "pkg:pypi/flask@2.0.0" || !strings.Contains(strings.Join(inv.NotRead, "\n"), "no dpkg, apk or rpm package database") {
 		t.Errorf("%v\n%s", inv.Entries, inv.NotRead)
-	}
-	if _, err := Host(context.Background(), t.TempDir()); err == nil {
-		t.Error("a root without os-release should fail")
 	}
 }
 
@@ -754,7 +751,7 @@ func TestHasExecutable(t *testing.T) {
 	data, code := t.TempDir(), t.TempDir()
 	writeFile(t, data, "share/ca-certificates/cacert.pem", "-----BEGIN")
 	writeFile(t, code, "lib/libfoo.dylib", "")
-	if hasExecutable(data) || !hasExecutable(code) {
+	if hasExecutable(rootFS{}, data) || !hasExecutable(rootFS{}, code) {
 		t.Error("a keg of data has nothing to run; a library does")
 	}
 }

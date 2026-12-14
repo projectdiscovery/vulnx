@@ -6,11 +6,15 @@ package scan
 import (
 	"bufio"
 	"bytes"
+	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/projectdiscovery/vulnx/v2/internal/fsread"
 )
 
 // Image is a container image a folder names: its reference and the files that name it (relative paths).
@@ -101,8 +105,10 @@ func dockerfileLines(raw []byte) []string {
 }
 
 // dockerfileImages reads the images a Dockerfile's FROM lines name: a build stage's name is not an image, scratch
-// is none, and an ARG's default (before the first FROM, or in the stage) fills a variable.
-func dockerfileImages(raw []byte) (refs, unresolved []string) {
+// is none, and an ARG's value fills a variable: the build argument given for it (args, from a Compose service that
+// builds the Dockerfile), else its default (before the first FROM, or in the stage). A build argument the
+// Dockerfile does not declare with ARG is not used, as docker build does not.
+func dockerfileImages(raw []byte, args map[string]string) (refs, unresolved []string) {
 	vars := map[string]string{}
 	stages := map[string]bool{}
 	add := func(list *[]string, s string) {
@@ -115,8 +121,11 @@ func dockerfileImages(raw []byte) (refs, unresolved []string) {
 		switch strings.ToUpper(fields[0]) {
 		case "ARG":
 			for _, f := range fields[1:] {
-				// ARG NAME with no default leaves NAME to a build argument: unset here
-				if name, value, ok := strings.Cut(f, "="); ok {
+				// ARG NAME with no default leaves NAME to a build argument: unset here when none is given
+				name, value, ok := strings.Cut(f, "=")
+				if v, given := args[name]; given {
+					vars[name] = v
+				} else if ok {
 					vars[name] = strings.Trim(value, `"'`)
 				}
 			}
@@ -146,24 +155,48 @@ func dockerfileImages(raw []byte) (refs, unresolved []string) {
 	return refs, unresolved
 }
 
-// composeImages reads the images a Compose file's services run: a service built here (with build:) runs what it
-// builds, its image: only the tag that build is given, so it is not an image to pull.
-func composeImages(raw []byte) (refs, unresolved []string, err error) {
+// composeService is what a Compose file's service says about its image.
+type composeService struct {
+	Image      string `yaml:"image"`
+	Build      any    `yaml:"build"`
+	PullPolicy string `yaml:"pull_policy"`
+}
+
+func composeServices(raw []byte) (map[string]composeService, error) {
 	var doc struct {
-		Services map[string]struct {
-			Image string `yaml:"image"`
-			Build any    `yaml:"build"`
-		} `yaml:"services"`
+		Services map[string]composeService `yaml:"services"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return doc.Services, nil
+}
+
+// composeImages reads the images a Compose file's services run, its variables expanded from env (the .env file
+// beside it; nil with none). A service built here (with build:) runs what it builds, its image: only the tag that
+// build is given, so it is not an image to pull; nor is another service's image: naming that tag, or one whose
+// pull_policy is never or build.
+func composeImages(raw []byte, env map[string]string) (refs, unresolved []string, err error) {
+	services, err := composeServices(raw)
+	if err != nil {
 		return nil, nil, err
 	}
-	for _, name := range sortedKeys(doc.Services) {
-		s := doc.Services[name]
-		if s.Image == "" || s.Build != nil {
+	built := map[string]bool{}
+	for _, s := range services {
+		if s.Build != nil && s.Image != "" {
+			ref, _ := expandImageVars(s.Image, env)
+			built[ref] = true
+		}
+	}
+	for _, name := range sortedKeys(services) {
+		s := services[name]
+		if s.Image == "" || s.Build != nil || s.PullPolicy == "never" || s.PullPolicy == "build" {
 			continue
 		}
-		ref, ok := expandImageVars(s.Image, nil)
+		ref, ok := expandImageVars(s.Image, env)
+		if built[ref] {
+			continue
+		}
 		list := &refs
 		if !ok {
 			list, ref = &unresolved, s.Image
@@ -173,6 +206,121 @@ func composeImages(raw []byte) (refs, unresolved []string, err error) {
 		}
 	}
 	return refs, unresolved, nil
+}
+
+// composeBuild is a Dockerfile a Compose service builds, relative to the Compose file's directory, and the build
+// arguments it gives.
+type composeBuild struct {
+	context, dockerfile string
+	args                map[string]string
+}
+
+// composeBuilds reads the Dockerfiles a Compose file's services build here and their build arguments, expanded
+// from env. A remote context (a git or HTTP URL) or an inline Dockerfile builds nothing in the folder.
+func composeBuilds(raw []byte, env map[string]string) []composeBuild {
+	services, err := composeServices(raw)
+	if err != nil {
+		return nil
+	}
+	var out []composeBuild
+	for _, name := range sortedKeys(services) {
+		b := composeBuild{context: ".", dockerfile: "Dockerfile", args: map[string]string{}}
+		switch build := services[name].Build.(type) {
+		case string:
+			b.context = build
+		case map[string]any:
+			if _, inline := build["dockerfile_inline"]; inline {
+				continue
+			}
+			if c, ok := build["context"].(string); ok && c != "" {
+				b.context = c
+			}
+			if d, ok := build["dockerfile"].(string); ok && d != "" {
+				b.dockerfile = d
+			}
+			composeArgs(build["args"], env, b.args)
+		default:
+			continue
+		}
+		var ok bool
+		if b.context, ok = expandImageVars(b.context, env); !ok || strings.Contains(b.context, "://") ||
+			strings.HasPrefix(b.context, "git@") {
+			continue
+		}
+		if b.dockerfile, ok = expandImageVars(b.dockerfile, env); !ok {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// composeArgs reads a build's args, a mapping or a list of NAME=value; a name with no value takes env's.
+func composeArgs(args any, env, out map[string]string) {
+	set := func(name string, value any, given bool) {
+		v := fmt.Sprint(value)
+		if !given || value == nil {
+			var ok bool
+			if v, ok = env[name]; !ok {
+				return
+			}
+		}
+		if v, ok := expandImageVars(v, env); ok {
+			out[name] = v
+		}
+	}
+	switch a := args.(type) {
+	case map[string]any:
+		for name, value := range a {
+			set(name, value, true)
+		}
+	case []any:
+		for _, item := range a {
+			if s, ok := item.(string); ok {
+				name, value, given := strings.Cut(s, "=")
+				set(name, value, given)
+			}
+		}
+	}
+}
+
+// composeEnv reads the .env file beside a Compose file, which Compose takes its variables from: NAME=value lines,
+// with export, quotes and comments as Compose reads them. nil when there is none.
+func composeEnv(dir string) map[string]string {
+	raw, err := fsread.ReadFile(filepath.Join(dir, ".env"), fsread.MaxConfigFile)
+	if err != nil {
+		return nil
+	}
+	env := map[string]string{}
+	sc := bufio.NewScanner(bytes.NewReader(cleanText(raw)))
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		name, value, ok := strings.Cut(line, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && value[0] == '\'' && strings.IndexByte(value[1:], '\'') >= 0 {
+			env[name] = value[1 : 1+strings.IndexByte(value[1:], '\'')] // single quotes: literal
+			continue
+		}
+		if len(value) >= 2 && value[0] == '"' && strings.IndexByte(value[1:], '"') >= 0 {
+			value = value[1 : 1+strings.IndexByte(value[1:], '"')]
+		} else if i := strings.Index(value, " #"); i >= 0 {
+			value = strings.TrimSpace(value[:i])
+		}
+		// a value may use the variables set above it; one using a variable with no value is left unset
+		if v, ok := expandImageVars(value, env); ok {
+			env[name] = v
+		}
+	}
+	return env
 }
 
 // dockerfileName is whether a file name is a Dockerfile's: Dockerfile, Containerfile, *.Dockerfile, Dockerfile.*.

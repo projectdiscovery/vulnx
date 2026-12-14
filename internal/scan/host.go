@@ -96,6 +96,15 @@ type Inventory struct {
 	KegLinked map[string]bool `json:"keg_linked,omitempty"`
 	HostOS    string          `json:"host_os,omitempty"`   // darwin, linux
 	HostArch  string          `json:"host_arch,omitempty"` // arm64, amd64; empty for a mounted root
+	// What only a folder scan's SBOM carries, never checked or sent: how its lockfiles depend on each component (by
+	// purl or Component.Ref), what they name that is neither checked nor listed as not checked (the project's own
+	// packages: workspace members, links, local paths), and the native libraries bundled inside its packages.
+	Deps    map[string]*Dep `json:"-"`
+	Kept    []Component     `json:"-"`
+	Bundled []NativeLib     `json:"-"`
+	// Resolved is each build tool run --resolve made (FolderOptions.Resolve)
+	Resolved []Resolution `json:"-"`
+	folder   bool         // read by Folder: its SBOM carries the above, the images and what was not checked
 
 	runtimePlaces     map[string]bool
 	goPackagesUnknown map[string]bool
@@ -181,28 +190,44 @@ func Host(ctx context.Context, root string) (Inventory, error) {
 	h := newHostReader(root, goos)
 	h.ctx = ctx
 	var err error
-	if goos == "darwin" {
-		err = h.macOS()
-	} else {
-		err = h.linuxOS()
+	if perr := safely(func() {
+		if goos == "darwin" {
+			err = h.macOS()
+		} else {
+			err = h.linuxOS()
+		}
+	}); perr != nil {
+		h.inv.NotRead = append(h.inv.NotRead, "the operating system's packages "+perr.Error())
 	}
 	if err != nil {
 		return h.inv, err
 	}
-	h.languagePackages()
-	h.binaries()
-	if goos == "darwin" || h.exists("home/linuxbrew/.linuxbrew/Cellar") {
-		h.homebrew()
+	// each part is read on its own: a reader failing on what it found costs only that part
+	steps := []struct {
+		what string
+		read func()
+		on   bool
+	}{
+		{"language packages", h.languagePackages, true},
+		{"programs", h.binaries, true},
+		{"Homebrew", h.homebrew, goos == "darwin" || h.exists("home/linuxbrew/.linuxbrew/Cellar")},
+		{"applications", h.applications, goos == "darwin"},
+		{"AI tools", h.aiTools, true},
+		{"local models", h.localModels, true},
 	}
-	if goos == "darwin" {
-		h.applications()
+	for _, s := range steps {
+		if !s.on {
+			continue
+		}
+		if err := safely(s.read); err != nil {
+			h.inv.NotRead = append(h.inv.NotRead, s.what+" "+err.Error())
+		}
 	}
-	h.aiTools()
-	h.localModels()
 	return h.inv, nil
 }
 
 func newHostReader(root, goos string) *hostReader {
+	named := filepath.Clean(root)
 	// files are attributed by their real paths, so the root is one too (/tmp is /private/tmp on macOS)
 	if real, err := filepath.EvalSymlinks(root); err == nil {
 		root = real
@@ -211,6 +236,9 @@ func newHostReader(root, goos string) *hostReader {
 		dirSeen: map[string]bool{}, metaSeen: map[string]string{}, bundles: map[string]map[string]string{},
 		inv: Inventory{FoundIn: map[string][]string{}, GoBinaries: map[string][]Binary{}, Fixes: map[string]Fix{}, Paths: map[string]string{},
 			EntrySource: map[string]string{}, OwnerApps: map[string]string{}, KegLinked: map[string]bool{}, HostOS: goos}}
+	if root != "/" {
+		h.fs = chrootFS(named, root)
+	}
 	if root == "/" {
 		h.inv.HostArch = runtime.GOARCH
 		if home, err := os.UserHomeDir(); err == nil {
@@ -223,6 +251,7 @@ func newHostReader(root, goos string) *hostReader {
 type hostReader struct {
 	ctx        context.Context // bounds the programs a reader runs (sw_vers, plutil, rpm)
 	root, goos string
+	fs         rootFS // how paths are reached: under a mounted root, never outside it
 	home       string // the scanning user's home, labelled ~; another user's is ~name
 	inv        Inventory
 	seen       map[string]bool              // entries already sent
@@ -236,7 +265,7 @@ type hostReader struct {
 func (h *hostReader) path(rel string) string { return filepath.Join(h.root, rel) }
 
 func (h *hostReader) exists(rel string) bool {
-	_, err := os.Stat(h.path(rel))
+	_, err := h.fs.stat(h.path(rel))
 	return err == nil
 }
 
@@ -246,7 +275,7 @@ func (h *hostReader) glob(patterns ...string) []string {
 	for i, p := range patterns {
 		abs[i] = h.path(p)
 	}
-	return globAll(abs...)
+	return h.fs.glob(abs...)
 }
 
 // globAll expands patterns to existing paths, a directory reached through two symlinked paths once.
@@ -344,7 +373,7 @@ func (h *hostReader) ownerPlace(real string) string {
 	if m := bundlePath.FindStringSubmatch(p); m != nil {
 		return h.bundlePlace(filepath.FromSlash(m[1]))
 	}
-	if dir := goToolchainRoot(real); dir != "" {
+	if dir := goToolchainRoot(h.fs, real); dir != "" {
 		label := h.label(dir)
 		h.at(label, dir)
 		h.fix(label, Fix{Kind: "binary", Target: "go", Note: "install the current Go from go.dev/dl (this one was installed at " + h.machinePath(dir) + ")"})
@@ -355,13 +384,13 @@ func (h *hostReader) ownerPlace(real string) string {
 
 // goToolchainRoot is the root of a Go distribution a file is in (/usr/local/go for /usr/local/go/bin/gofmt): a
 // directory with a VERSION file naming a go release above the file's bin or pkg/tool directory.
-func goToolchainRoot(real string) string {
+func goToolchainRoot(fs rootFS, real string) string {
 	for dir := filepath.Dir(real); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
 		base := filepath.Base(dir)
 		if base == "bin" || base == "pkg" || base == "tool" || strings.Contains(base, "_") {
 			continue
 		}
-		raw, err := fsread.ReadFile(filepath.Join(dir, "VERSION"), fsread.MaxConfigFile)
+		raw, err := fs.readFile(filepath.Join(dir, "VERSION"), fsread.MaxConfigFile)
 		if err == nil && bytes.HasPrefix(raw, []byte("go1")) {
 			return dir
 		}
@@ -375,12 +404,15 @@ func (h *hostReader) machinePath(p string) string {
 	if h.root == "/" {
 		return filepath.ToSlash(p)
 	}
-	for _, q := range []string{p, evalOr(p)} {
-		if rel, err := filepath.Rel(h.root, q); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
-			return "/" + filepath.ToSlash(rel)
-		}
+	// every path read is under the root: one that is not is named by its file only, never as this machine's path
+	rel, ok := h.fs.rel(p)
+	if !ok { // the root named by another link
+		rel, ok = relUnder(h.root, evalOr(p))
 	}
-	return filepath.ToSlash(p)
+	if ok {
+		return "/" + filepath.ToSlash(rel)
+	}
+	return filepath.Base(p)
 }
 
 // evalOr is p's real path; for a path that does not exist (yet), its nearest existing ancestor's real path with the
@@ -446,11 +478,11 @@ func (h *hostReader) kegPlace(keg string) string {
 // kegCurrent is whether <prefix>/opt/<formula> resolves to keg; a formula with no opt link is taken as current.
 func (h *hostReader) kegCurrent(keg string) bool {
 	prefix := filepath.Dir(filepath.Dir(filepath.Dir(keg)))
-	opt, err := filepath.EvalSymlinks(filepath.Join(prefix, "opt", filepath.Base(filepath.Dir(keg))))
+	opt, err := h.fs.real(filepath.Join(prefix, "opt", filepath.Base(filepath.Dir(keg))))
 	if err != nil {
 		return true
 	}
-	real, err := filepath.EvalSymlinks(keg)
+	real, err := h.fs.real(keg)
 	return err != nil || real == opt
 }
 
@@ -486,7 +518,7 @@ func (h *hostReader) pythonPlace(dir string) (string, Fix) {
 	}
 	prefix := strings.TrimSuffix(path, m[0])
 	if h.root != "/" {
-		prefix = "/" + strings.TrimPrefix(strings.TrimPrefix(prefix, filepath.ToSlash(h.root)), "/")
+		prefix = h.machinePath(filepath.FromSlash(prefix))
 	}
 	return label, Fix{Kind: "pip", Command: ShellQuote(prefix+"/bin/"+m[1]) + " -m pip install -U"}
 }
@@ -539,32 +571,92 @@ func (h *hostReader) macOS() error {
 	return nil
 }
 
-// osRelease reads ID and VERSION_ID from os-release.
-func osRelease(root string) (id, version string, err error) {
+// osRelease reads ID and VERSION_ID from os-release (etc/os-release, else usr/lib/os-release), resolved inside the
+// root. found is false when neither is there; err is set when one is there and could not be read.
+func osRelease(fs rootFS, root string) (id, version string, found bool, err error) {
 	var raw []byte
 	for _, p := range []string{"etc/os-release", "usr/lib/os-release"} {
-		if raw, err = fsread.ReadFile(filepath.Join(root, p), fsread.MaxConfigFile); err == nil {
+		full := filepath.Join(root, p)
+		if raw, err = fs.readFile(full, fsread.MaxConfigFile); err == nil {
 			break
+		}
+		// a link to nothing there is no file, as for systemd; a FIFO, a directory or a loop is one not read
+		if !errors.Is(err, os.ErrNotExist) && fs.lexists(full) {
+			return "", "", true, fmt.Errorf("%s could not be read: %w", "/"+p, err)
 		}
 	}
 	if raw == nil {
-		return "", "", fmt.Errorf("no readable os-release under %s: not a Linux root filesystem (%w)", root, err)
+		return "", "", false, nil
 	}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), "=")
+	id, version = parseOSRelease(raw)
+	return id, version, true, nil
+}
+
+// parseOSRelease reads ID and VERSION_ID the way systemd reads os-release: comment lines and blank lines are
+// skipped, an "export " prefix and blanks around = are allowed, a value is unquoted (up to a blank or a #) or
+// quoted, and the first assignment of a key counts.
+func parseOSRelease(raw []byte) (id, version string) {
+	var haveID, haveVersion bool
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "export"); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+			line = strings.TrimSpace(rest)
+		}
+		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
-		switch k {
+		switch strings.TrimSpace(k) {
 		case "ID":
-			id = strings.ToLower(v)
+			if !haveID {
+				id, haveID = strings.ToLower(osReleaseValue(v)), true
+			}
 		case "VERSION_ID":
-			version = v
+			if !haveVersion {
+				version, haveVersion = osReleaseValue(v), true
+			}
 		}
 	}
-	return id, version, sc.Err()
+	return id, version
+}
+
+// osReleaseValue is a shell-style value: quoted parts joined, an unquoted part ended by a blank or a comment.
+func osReleaseValue(v string) string {
+	v = strings.TrimSpace(v)
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; c {
+		case '"':
+			for i++; i < len(v) && v[i] != '"'; i++ {
+				if v[i] == '\\' && i+1 < len(v) && strings.IndexByte("\"\\$`", v[i+1]) >= 0 {
+					i++
+				}
+				b.WriteByte(v[i])
+			}
+		case '\'':
+			for i++; i < len(v) && v[i] != '\''; i++ {
+				b.WriteByte(v[i])
+			}
+		case ' ', '\t':
+			return b.String()
+		case '#':
+			if i == 0 { // a comment where the value would be
+				return ""
+			}
+			b.WriteByte(c)
+		case '\\':
+			if i+1 < len(v) {
+				i++
+				b.WriteByte(v[i])
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // distroQualifier is SecurityContext's distro= value and the purl namespace for a distribution release.
@@ -591,12 +683,17 @@ func distroQualifier(id, version string) (namespace, qualifier string) {
 	return id, id + "-" + version
 }
 
-// linuxOS reads the distribution's package database. A root with none (a minimal image) is still read for the
-// other sources; the gap is reported.
+// linuxOS reads the distribution's package database. A root with none (a minimal image), or with no os-release (an
+// image built FROM scratch), is still read for the other sources; the gap is reported.
 func (h *hostReader) linuxOS() error {
-	id, version, err := osRelease(h.root)
-	if err != nil {
-		return err
+	id, version, found, err := osRelease(h.fs, h.root)
+	switch {
+	case err != nil:
+		h.inv.NotRead = append(h.inv.NotRead, "OS packages: os-release "+err.Error()+": the distribution is unknown")
+		return nil
+	case !found:
+		h.inv.NotRead = append(h.inv.NotRead, "OS packages: no os-release (an image built FROM scratch has none): the distribution is unknown, so no OS package was read")
+		return nil
 	}
 	h.inv.OS = strings.TrimSpace(id + " " + version)
 	// a distribution's advisories are per release, and the API refuses a package of any other: such packages are
@@ -608,7 +705,7 @@ func (h *hostReader) linuxOS() error {
 	case version == "":
 		unjudged = "os-release names no VERSION_ID: the release is unknown"
 	}
-	source, entries, err := linuxPackages(h.ctx, h.root, id, version)
+	source, entries, err := linuxPackages(h.ctx, h.fs, h.root, id, version)
 	if err != nil {
 		h.inv.NotRead = append(h.inv.NotRead, err.Error())
 		return nil
@@ -652,17 +749,50 @@ func purlParts(purl string) (namespace, name, version string) {
 	return namespace, unescape(rest), version
 }
 
-func linuxPackages(ctx context.Context, root, id, version string) (string, []string, error) {
+func linuxPackages(ctx context.Context, fs rootFS, root, id, version string) (string, []string, error) {
 	ns, distro := distroQualifier(id, version)
 	var entries []string
 	q := func(extra url.Values) string {
 		extra.Set("distro", distro)
 		return "?" + extra.Encode()
 	}
-	if raw, err := fsread.ReadFile(filepath.Join(root, "var/lib/dpkg/status"), fsread.MaxPackageDB); err == nil {
-		pkgs, err := dpkgInstalled(bytes.NewReader(raw))
-		if err != nil {
-			return "", nil, fmt.Errorf("OS packages: dpkg's status file under %s could not be read whole: %w", root, err)
+	unreadable := func(what string, err error) error {
+		return fmt.Errorf("OS packages: %s under %s is there and could not be read (%v)", what, root, err)
+	}
+	empty := func(what string) error {
+		return fmt.Errorf("OS packages: %s under %s is empty: no package could be read from it", what, root)
+	}
+
+	status := filepath.Join(root, "var/lib/dpkg/status")
+	var stanzas []string // distroless images keep one file per package in status.d, with no status line
+	for _, p := range fs.glob(filepath.Join(root, "var/lib/dpkg/status.d/*")) {
+		if !strings.HasSuffix(p, ".md5sums") {
+			stanzas = append(stanzas, p)
+		}
+	}
+	if raw, err := fs.readFile(status, fsread.MaxPackageDB); err == nil || fs.lexists(status) || len(stanzas) > 0 {
+		var pkgs []osPackage
+		switch {
+		case err == nil:
+			if len(bytes.TrimSpace(raw)) == 0 && len(stanzas) == 0 {
+				return "", nil, empty("dpkg's status file")
+			}
+			if pkgs, err = dpkgInstalled(bytes.NewReader(raw)); err != nil {
+				return "", nil, fmt.Errorf("OS packages: dpkg's status file under %s could not be read whole: %w", root, err)
+			}
+		case fs.lexists(status):
+			return "", nil, unreadable("dpkg's status file", err)
+		}
+		for _, p := range stanzas {
+			raw, err := fs.readFile(p, fsread.MaxPackageDB)
+			if err != nil {
+				return "", nil, unreadable("dpkg's status.d/"+filepath.Base(p), err)
+			}
+			got, err := dpkgStanzas(bytes.NewReader(raw), false)
+			if err != nil {
+				return "", nil, fmt.Errorf("OS packages: dpkg's status.d/%s under %s could not be read whole: %w", filepath.Base(p), root, err)
+			}
+			pkgs = append(pkgs, got...)
 		}
 		for _, p := range pkgs {
 			extra := url.Values{}
@@ -676,73 +806,82 @@ func linuxPackages(ctx context.Context, root, id, version string) (string, []str
 				}
 				extra.Set("upstream", up)
 			}
-			entries = append(entries, fmt.Sprintf("pkg:deb/%s/%s@%s%s", ns, p.name, url.PathEscape(p.version), q(extra)))
+			entries = append(entries, fmt.Sprintf("pkg:deb/%s/%s@%s%s", ns, purlSegment(p.name), purlVersion(p.version), q(extra)))
 		}
 		return "dpkg", entries, nil
 	}
-	if raw, err := fsread.ReadFile(filepath.Join(root, "lib/apk/db/installed"), fsread.MaxPackageDB); err == nil {
+	installed := filepath.Join(root, "lib/apk/db/installed")
+	if raw, err := fs.readFile(installed, fsread.MaxPackageDB); err == nil || fs.lexists(installed) {
+		if err != nil {
+			return "", nil, unreadable("apk's installed database", err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return "", nil, empty("apk's installed database")
+		}
 		pkgs, err := apkInstalled(bytes.NewReader(raw))
 		if err != nil {
 			return "", nil, fmt.Errorf("OS packages: apk's installed database under %s could not be read whole: %w", root, err)
 		}
 		for _, p := range pkgs {
 			extra := url.Values{}
+			if p.arch != "" {
+				extra.Set("arch", p.arch)
+			}
 			if p.source != "" && p.source != p.name {
 				extra.Set("upstream", p.source)
 			}
-			entries = append(entries, fmt.Sprintf("pkg:apk/alpine/%s@%s%s", p.name, url.PathEscape(p.version), q(extra)))
+			entries = append(entries, fmt.Sprintf("pkg:apk/alpine/%s@%s%s", purlSegment(p.name), purlVersion(p.version), q(extra)))
 		}
 		return "apk", entries, nil
 	}
-	// a mounted root is asked with the host's rpm: --root reads the database under it
-	db := slices.ContainsFunc([]string{"var/lib/rpm", "usr/lib/sysimage/rpm"}, func(rel string) bool {
-		_, err := os.Stat(filepath.Join(root, rel))
-		return err == nil
-	})
-	if !db {
-		return "", nil, fmt.Errorf("OS packages: no dpkg, apk or rpm package database under %s", root)
-	}
-	args := []string{"-qa", "--qf", "%{NAME}|%{EPOCHNUM}|%{VERSION}-%{RELEASE}|%{ARCH}|%{SOURCERPM}\\n"}
-	if root != "/" {
-		args = append([]string{"--root", root}, args...)
-	}
-	out, err := runCapped(ctx, commandOutputCap, "/usr/bin/rpm", args...)
+	pkgs, err := rpmPackages(ctx, fs, root)
 	if err != nil {
-		return "", nil, fmt.Errorf("OS packages: an RPM database is under %s, and rpm could not read it (%w)", root, err)
+		return "", nil, err
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Split(strings.TrimSpace(line), "|")
-		if len(f) != 5 || f[0] == "" || f[0] == "gpg-pubkey" {
+	for _, p := range pkgs {
+		if p.name == "" || p.name == "gpg-pubkey" {
 			continue
 		}
 		extra := url.Values{}
-		if f[1] != "" && f[1] != "0" {
-			extra.Set("epoch", f[1])
+		if p.epoch != "" && p.epoch != "0" {
+			extra.Set("epoch", p.epoch)
 		}
-		if f[3] != "" && f[3] != "(none)" {
-			extra.Set("arch", f[3])
+		if p.arch != "" && p.arch != "(none)" {
+			extra.Set("arch", p.arch)
 		}
-		if f[4] != "" && f[4] != "(none)" {
-			extra.Set("upstream", f[4])
+		if p.source != "" && p.source != "(none)" {
+			extra.Set("upstream", p.source)
 		}
-		entries = append(entries, fmt.Sprintf("pkg:rpm/%s/%s@%s%s", ns, f[0], url.PathEscape(f[2]), q(extra)))
+		entries = append(entries, fmt.Sprintf("pkg:rpm/%s/%s@%s%s", ns, purlSegment(p.name), purlVersion(p.version), q(extra)))
 	}
 	return "rpm", entries, nil
 }
 
-type osPackage struct{ name, version, arch, source, sourceVersion string }
+// purlSegment escapes a package name as one purl segment: a / or ? in a name read from disk would otherwise move it
+// into the namespace or the qualifiers.
+func purlSegment(name string) string {
+	return strings.ReplaceAll(url.PathEscape(name), "@", "%40")
+}
+
+type osPackage struct{ name, version, arch, source, sourceVersion, epoch string }
 
 // dpkgInstalled reads dpkg's status file: installed packages with their source package. A scan that stops early
 // (a line over 1 MiB) is an error: a part of the database would read as all of it.
 func dpkgInstalled(f io.Reader) ([]osPackage, error) {
+	return dpkgStanzas(f, true)
+}
+
+// dpkgStanzas reads dpkg control stanzas; with needStatus only those whose Status says installed (status.d files
+// carry none: each is an installed package).
+func dpkgStanzas(f io.Reader, needStatus bool) ([]osPackage, error) {
 	var out []osPackage
 	var cur osPackage
-	installed := false
+	installed := !needStatus
 	flush := func() {
 		if installed && cur.name != "" && cur.version != "" {
 			out = append(out, cur)
 		}
-		cur, installed = osPackage{}, false
+		cur, installed = osPackage{}, !needStatus
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
@@ -870,7 +1009,7 @@ func (h *hostReader) languagePackages() {
 	dirs = h.glob(gemDirs...)
 	var gems []found
 	for _, d := range dirs {
-		real, _ := filepath.EvalSymlinks(d)
+		real, _ := h.fs.real(d)
 		if h.dirSeen[real] {
 			continue
 		}
@@ -893,8 +1032,8 @@ func (h *hostReader) languagePackages() {
 			h.fix(defaults, Fix{Kind: "gem", Note: "default gems ship with Ruby: update that Ruby (gem update installs a second copy beside them)"})
 		}
 		h.at(defaults, filepath.Join(d, "default"))
-		gems = append(gems, foundIn(label, rubyGems(d))...)
-		gems = append(gems, foundIn(defaults, rubyGems(filepath.Join(d, "default")))...)
+		gems = append(gems, foundIn(label, rubyGemsIn(h.fs, d))...)
+		gems = append(gems, foundIn(defaults, rubyGemsIn(h.fs, filepath.Join(d, "default")))...)
 	}
 	h.add("gems", count(len(dirs), "gem dir", "gem dirs"), gems, nil)
 	h.inv.NotRead = append(h.inv.NotRead, "virtualenvs, conda environments and project dependencies (scan their lockfiles)",
@@ -907,16 +1046,16 @@ func (h *hostReader) languagePackages() {
 // distribution has several metadata directories, the one the installed files match counts and the others are
 // leftovers, returned as not assessed.
 func (h *hostReader) pythonFound(dir, in string) (out []found, leftovers []Component) {
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := h.fs.real(dir)
 	if err != nil || h.dirSeen[real] {
 		return nil, nil
 	}
 	h.dirSeen[real] = true
 	dirKeg := kegPath.FindStringSubmatch(filepath.ToSlash(real))
-	current, stale := pickCurrentDists(dir, pythonDists(dir))
+	current, stale := pickCurrentDists(h.fs, dir, pythonDists(h.fs, dir))
 	for _, d := range current {
 		entry := d.entry()
-		metaReal, err := filepath.EvalSymlinks(d.meta)
+		metaReal, err := h.fs.real(d.meta)
 		if err != nil {
 			metaReal = d.meta
 		}
@@ -942,21 +1081,21 @@ func (h *hostReader) pythonFound(dir, in string) (out []found, leftovers []Compo
 // vulnerable dependency of a global tool is updated with the tool (npm update -g <tool>). npm in a Homebrew
 // prefix came with the node formula and is updated with it.
 func (h *hostReader) nodeFound(dir string) []found {
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := h.fs.real(dir)
 	if err != nil || h.dirSeen[real] {
 		return nil
 	}
 	h.dirSeen[real] = true
 	var out []found
 	base := h.label(dir)
-	for _, tool := range nodeTools(dir) {
-		entries := nodePackageTree(tool.dir, 0)
+	for _, tool := range nodeTools(h.fs, dir) {
+		entries := nodePackageTree(h.fs, tool.dir, 0)
 		if len(entries) == 0 {
 			continue
 		}
 		place := ""
 		if tool.name == "npm" && (strings.HasSuffix(base, "/homebrew") || strings.HasSuffix(base, "/.linuxbrew") || base == "/usr/local") {
-			if keg, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(filepath.Dir(dir)), "opt", "node")); err == nil {
+			if keg, err := h.fs.real(filepath.Join(filepath.Dir(filepath.Dir(dir)), "opt", "node")); err == nil {
 				place = h.kegPlace(keg)
 			}
 		}
@@ -974,9 +1113,9 @@ type nodeTool struct{ name, dir string }
 
 // nodeTools are the packages at the top of a node_modules directory (scoped ones included); linked packages
 // (symlinks to a working copy) are local code and left out.
-func nodeTools(dir string) []nodeTool {
+func nodeTools(fs rootFS, dir string) []nodeTool {
 	var out []nodeTool
-	ents, err := os.ReadDir(dir)
+	ents, err := fs.readDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -988,7 +1127,7 @@ func nodeTools(dir string) []nodeTool {
 			out = append(out, nodeTool{e.Name(), filepath.Join(dir, e.Name())})
 			continue
 		}
-		scoped, _ := os.ReadDir(filepath.Join(dir, e.Name()))
+		scoped, _ := fs.readDir(filepath.Join(dir, e.Name()))
 		for _, s := range scoped {
 			if s.IsDir() {
 				out = append(out, nodeTool{e.Name() + "/" + s.Name(), filepath.Join(dir, e.Name(), s.Name())})
@@ -1010,7 +1149,8 @@ var pypiNameSep = regexp.MustCompile(`[-_.]+`)
 // pythonPackages reads a site-packages directory: each *.dist-info/METADATA or *.egg-info/PKG-INFO names one
 // installed distribution; of several for one name, the one installed (pickCurrentDists).
 func pythonPackages(dir string) []string {
-	current, _ := pickCurrentDists(dir, pythonDists(dir))
+	fs := withinFS(dir) // a folder's site-packages: a link out of it is not followed
+	current, _ := pickCurrentDists(fs, dir, pythonDists(fs, dir))
 	out := make([]string, len(current))
 	for i, d := range current {
 		out[i] = d.entry()
@@ -1026,12 +1166,12 @@ type pyDist struct {
 }
 
 func (d pyDist) entry() string {
-	return fmt.Sprintf("pkg:pypi/%s@%s", d.name, url.PathEscape(d.version))
+	return fmt.Sprintf("pkg:pypi/%s@%s", purlSegment(d.name), purlVersion(d.version))
 }
 
-func pythonDists(dir string) []pyDist {
+func pythonDists(fs rootFS, dir string) []pyDist {
 	var out []pyDist
-	ents, err := os.ReadDir(dir)
+	ents, err := fs.readDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -1047,7 +1187,7 @@ func pythonDists(dir string) []pyDist {
 		default:
 			continue
 		}
-		name, version := pythonMetadata(meta)
+		name, version := pythonMetadataIn(fs, meta)
 		if name == "" || version == "" {
 			continue
 		}
@@ -1061,7 +1201,7 @@ func pythonDists(dir string) []pyDist {
 // install left, a dist-info a crashed pip left), the one whose files are installed: a dist-info whose RECORD hash
 // for a module file differs from the file is out; then the one whose version the module's __version__ names; then
 // the most recently written. A name with one metadata directory is kept as it is.
-func pickCurrentDists(dir string, dists []pyDist) (current, stale []pyDist) {
+func pickCurrentDists(fs rootFS, dir string, dists []pyDist) (current, stale []pyDist) {
 	byName := map[string][]pyDist{}
 	var order []string
 	for _, d := range dists {
@@ -1077,11 +1217,11 @@ func pickCurrentDists(dir string, dists []pyDist) (current, stale []pyDist) {
 			continue
 		}
 		keep := group
-		if matched := filterDists(keep, func(d pyDist) bool { return recordMatches(dir, d) >= 0 }); len(matched) > 0 {
+		if matched := filterDists(keep, func(d pyDist) bool { return recordMatches(fs, dir, d) >= 0 }); len(matched) > 0 {
 			keep = matched
 		}
 		if len(keep) > 1 {
-			if v := moduleVersion(dir, keep[0]); v != "" {
+			if v := moduleVersion(fs, dir, keep[0]); v != "" {
 				if matched := filterDists(keep, func(d pyDist) bool { return d.version == v }); len(matched) > 0 {
 					keep = matched
 				}
@@ -1090,7 +1230,7 @@ func pickCurrentDists(dir string, dists []pyDist) (current, stale []pyDist) {
 		if len(keep) > 1 {
 			newest := keep[0]
 			for _, d := range keep[1:] {
-				if modTime(d.meta).After(modTime(newest.meta)) {
+				if modTime(fs, d.meta).After(modTime(fs, newest.meta)) {
 					newest = d
 				}
 			}
@@ -1116,8 +1256,8 @@ func filterDists(ds []pyDist, keep func(pyDist) bool) []pyDist {
 	return out
 }
 
-func modTime(path string) time.Time {
-	st, err := os.Stat(path)
+func modTime(fs rootFS, path string) time.Time {
+	st, err := fs.stat(path)
 	if err != nil {
 		return time.Time{}
 	}
@@ -1127,11 +1267,11 @@ func modTime(path string) time.Time {
 // recordMatches checks a dist-info's RECORD against one installed module file it lists with a hash: 1 when the
 // file's sha256 is the one recorded, -1 when it differs or the file is gone, 0 when there is nothing to check (an
 // egg-info, no RECORD, no hashed module file).
-func recordMatches(dir string, d pyDist) int {
+func recordMatches(fs rootFS, dir string, d pyDist) int {
 	if !strings.HasSuffix(d.info, ".dist-info") {
 		return 0
 	}
-	raw, err := fsread.ReadFile(filepath.Join(d.info, "RECORD"), fsread.MaxConfigFile)
+	raw, err := fs.readFile(filepath.Join(d.info, "RECORD"), fsread.MaxConfigFile)
 	if err != nil {
 		return 0
 	}
@@ -1141,7 +1281,7 @@ func recordMatches(dir string, d pyDist) int {
 			strings.Contains(f[0], ".dist-info/") || !strings.HasPrefix(f[1], "sha256=") {
 			continue
 		}
-		body, err := fsread.ReadFile(filepath.Join(dir, filepath.FromSlash(f[0])), 64<<20)
+		body, err := fs.readFile(filepath.Join(dir, filepath.FromSlash(f[0])), 64<<20)
 		if err != nil {
 			return -1
 		}
@@ -1158,15 +1298,15 @@ var dunderVersion = regexp.MustCompile(`(?m)^__version__\s*(?::\s*str\s*)?=\s*['
 
 // moduleVersion is the __version__ a distribution's top-level module declares ("" when it declares none): the
 // module named in its top_level.txt, else the distribution's name.
-func moduleVersion(dir string, d pyDist) string {
+func moduleVersion(fs rootFS, dir string, d pyDist) string {
 	module := strings.ReplaceAll(d.name, "-", "_")
-	if raw, err := fsread.ReadFile(filepath.Join(d.info, "top_level.txt"), fsread.MaxConfigFile); err == nil {
+	if raw, err := fs.readFile(filepath.Join(d.info, "top_level.txt"), fsread.MaxConfigFile); err == nil {
 		if first, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n"); first != "" {
 			module = strings.TrimSpace(first)
 		}
 	}
 	for _, f := range []string{filepath.Join(module, "__init__.py"), module + ".py", filepath.Join(module, "__about__.py"), filepath.Join(module, "_version.py")} {
-		raw, err := fsread.ReadFile(filepath.Join(dir, f), 1<<20)
+		raw, err := fs.readFile(filepath.Join(dir, f), 1<<20)
 		if err != nil {
 			continue
 		}
@@ -1179,7 +1319,11 @@ func moduleVersion(dir string, d pyDist) string {
 
 // pythonMetadata reads Name and Version from the header block of a core metadata file.
 func pythonMetadata(path string) (name, version string) {
-	raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+	return pythonMetadataIn(rootFS{}, path)
+}
+
+func pythonMetadataIn(fs rootFS, path string) (name, version string) {
+	raw, err := fs.readFile(path, fsread.MaxConfigFile)
 	if err != nil {
 		return "", ""
 	}
@@ -1201,11 +1345,15 @@ func pythonMetadata(path string) (name, version string) {
 // nodePackages reads a node_modules directory, scoped packages and nested node_modules included. Linked
 // packages (symlinks to a working copy) are local code, not a registry release, and are not read.
 func nodePackages(dir string, depth int) []string {
+	return nodePackagesIn(withinFS(dir), dir, depth) // a folder's node_modules: a link out of it is not followed
+}
+
+func nodePackagesIn(fs rootFS, dir string, depth int) []string {
 	if depth > 32 {
 		return nil
 	}
 	var out []string
-	ents, err := os.ReadDir(dir)
+	ents, err := fs.readDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -1216,7 +1364,7 @@ func nodePackages(dir string, depth int) []string {
 		pkgDirs := []string{filepath.Join(dir, e.Name())}
 		if strings.HasPrefix(e.Name(), "@") {
 			pkgDirs = nil
-			scoped, _ := os.ReadDir(filepath.Join(dir, e.Name()))
+			scoped, _ := fs.readDir(filepath.Join(dir, e.Name()))
 			for _, s := range scoped {
 				if s.IsDir() {
 					pkgDirs = append(pkgDirs, filepath.Join(dir, e.Name(), s.Name()))
@@ -1224,7 +1372,7 @@ func nodePackages(dir string, depth int) []string {
 			}
 		}
 		for _, p := range pkgDirs {
-			raw, err := fsread.ReadFile(filepath.Join(p, "package.json"), fsread.MaxConfigFile)
+			raw, err := fs.readFile(filepath.Join(p, "package.json"), fsread.MaxConfigFile)
 			if err != nil {
 				continue
 			}
@@ -1232,22 +1380,22 @@ func nodePackages(dir string, depth int) []string {
 			if json.Unmarshal(raw, &pj) == nil && pj.Name != "" && pj.Version != "" {
 				out = append(out, npmPurl(pj.Name, pj.Version))
 			}
-			out = append(out, nodePackages(filepath.Join(p, "node_modules"), depth+1)...)
+			out = append(out, nodePackagesIn(fs, filepath.Join(p, "node_modules"), depth+1)...)
 		}
 	}
 	return out
 }
 
 // nodePackageTree is one package directory: its own package and the packages in its node_modules.
-func nodePackageTree(dir string, depth int) []string {
+func nodePackageTree(fs rootFS, dir string, depth int) []string {
 	var out []string
-	if raw, err := fsread.ReadFile(filepath.Join(dir, "package.json"), fsread.MaxConfigFile); err == nil {
+	if raw, err := fs.readFile(filepath.Join(dir, "package.json"), fsread.MaxConfigFile); err == nil {
 		var pj struct{ Name, Version string }
 		if json.Unmarshal(raw, &pj) == nil && pj.Name != "" && pj.Version != "" {
 			out = append(out, npmPurl(pj.Name, pj.Version))
 		}
 	}
-	return append(out, nodePackages(filepath.Join(dir, "node_modules"), depth+1)...)
+	return append(out, nodePackagesIn(fs, filepath.Join(dir, "node_modules"), depth+1)...)
 }
 
 var (
@@ -1257,8 +1405,12 @@ var (
 
 // rubyGems reads a gem specifications directory: one name-version.gemspec per installed gem.
 func rubyGems(dir string) []string {
+	return rubyGemsIn(withinFS(dir), dir)
+}
+
+func rubyGemsIn(fs rootFS, dir string) []string {
 	var out []string
-	ents, err := os.ReadDir(dir)
+	ents, err := fs.readDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -1266,7 +1418,7 @@ func rubyGems(dir string) []string {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".gemspec") {
 			continue
 		}
-		raw, err := fsread.ReadFile(filepath.Join(dir, e.Name()), fsread.MaxConfigFile)
+		raw, err := fs.readFile(filepath.Join(dir, e.Name()), fsread.MaxConfigFile)
 		if err != nil {
 			continue
 		}
@@ -1274,7 +1426,7 @@ func rubyGems(dir string) []string {
 		if n == nil || v == nil {
 			continue
 		}
-		out = append(out, fmt.Sprintf("pkg:gem/%s@%s", n[1], url.PathEscape(string(v[1]))))
+		out = append(out, fmt.Sprintf("pkg:gem/%s@%s", n[1], purlVersion(string(v[1]))))
 	}
 	return out
 }
@@ -1313,7 +1465,13 @@ var backupName = regexp.MustCompile(`\.(bak|old|orig|backup)([-._]|$)|[.-]before
 // In a bundle (inBundle) a file without an execute bit is read too: some applications set it when they first run
 // what they ship.
 func (h *hostReader) readExecutable(name, path string, b *binaryModules, inBundle bool) {
-	real, err := filepath.EvalSymlinks(path)
+	if err := safely(func() { h.readOneExecutable(name, path, b, inBundle) }); err != nil {
+		h.inv.NotRead = append(h.inv.NotRead, h.machinePath(path)+" "+err.Error())
+	}
+}
+
+func (h *hostReader) readOneExecutable(name, path string, b *binaryModules, inBundle bool) {
+	real, err := h.fs.real(path)
 	if err != nil {
 		return
 	}
@@ -1374,7 +1532,7 @@ type binaryModules struct {
 func (h *hostReader) readBinaries(dirs []string) binaryModules {
 	var b binaryModules
 	for _, d := range dirs {
-		ents, err := os.ReadDir(d)
+		ents, err := h.fs.readDir(d)
 		if err != nil {
 			continue
 		}
@@ -1410,7 +1568,7 @@ func goModulesFrom(reader io.ReaderAt) (out []string, renamed map[string]bool, m
 	renamed = map[string]bool{}
 	if v := strings.TrimPrefix(bi.GoVersion, "go"); v != "" {
 		v, _, _ = strings.Cut(v, " ") // "go1.22.1 X:boringcrypto"
-		out = append(out, "pkg:golang/stdlib@"+url.PathEscape(v))
+		out = append(out, "pkg:golang/stdlib@"+purlVersion(v))
 	}
 	mods := append([]*debug.Module{&bi.Main}, bi.Deps...)
 	for _, m := range mods {
@@ -1421,7 +1579,7 @@ func goModulesFrom(reader io.ReaderAt) (out []string, renamed map[string]bool, m
 		if m.Path == "" || m.Version == "" || m.Version == "(devel)" {
 			continue
 		}
-		entry := fmt.Sprintf("pkg:golang/%s@%s", m.Path, url.PathEscape(m.Version))
+		entry := fmt.Sprintf("pkg:golang/%s@%s", m.Path, purlVersion(m.Version))
 		out = append(out, entry)
 		if moved {
 			renamed[entry] = true
@@ -1483,7 +1641,7 @@ func rustCratesFrom(reader io.ReaderAt) ([]string, bool) {
 	var out []string
 	for _, p := range doc.Packages {
 		if p.Source == "crates.io" && p.Name != "" && p.Version != "" {
-			out = append(out, fmt.Sprintf("pkg:cargo/%s@%s", p.Name, url.PathEscape(p.Version)))
+			out = append(out, fmt.Sprintf("pkg:cargo/%s@%s", purlSegment(p.Name), purlVersion(p.Version)))
 		}
 	}
 	return out, true
@@ -1624,14 +1782,19 @@ func (h *hostReader) homebrew() {
 	var notAssessed []Component
 	formulae, byProduct, byContents := 0, 0, 0
 	for _, cellar := range h.glob("opt/homebrew/Cellar", "usr/local/Cellar", "home/linuxbrew/.linuxbrew/Cellar") {
-		names, _ := os.ReadDir(cellar)
+		if h.fs.mode != fsLive { // under a mounted root, the Cellar as resolved inside it: its kegs are walked
+			if real, err := h.fs.real(cellar); err == nil {
+				cellar = real
+			}
+		}
+		names, _ := h.fs.readDir(cellar)
 		for _, n := range names {
 			// a link (Cellar/postgresql -> postgresql@14, python-certifi -> certifi) is an old name of a formula
 			// read under its own
 			if n.Type()&os.ModeSymlink != 0 {
 				continue
 			}
-			versions, _ := os.ReadDir(filepath.Join(cellar, n.Name()))
+			versions, _ := h.fs.readDir(filepath.Join(cellar, n.Name()))
 			for _, v := range versions {
 				if !v.IsDir() || strings.HasPrefix(v.Name(), ".") {
 					continue
@@ -1645,12 +1808,12 @@ func (h *hostReader) homebrew() {
 				if products, ok := brewProducts[base]; ok {
 					// a keg with nothing runnable (python@3.9's leftover Python Launcher and man pages) is not the
 					// product: its CVEs are not on this machine
-					if !kegRunnable(keg) {
+					if !kegRunnable(h.fs, keg) {
 						h.inv.DataOnly = append(h.inv.DataOnly, Component{Name: n.Name(), Version: v.Name(), Source: "homebrew",
 							Reason: "no program or library in the keg: an upgrade's leftover"})
 						continue
 					}
-					ver := brewVersion(base, keg, brewRevision.ReplaceAllString(v.Name(), ""))
+					ver := brewVersion(h.fs, base, keg, brewRevision.ReplaceAllString(v.Name(), ""))
 					for _, p := range products {
 						entries = append(entries, found{productCPE(p, ver), in})
 					}
@@ -1661,12 +1824,12 @@ func (h *hostReader) homebrew() {
 					byContents++
 					continue
 				}
-				if repo := formulaRepository(keg, n.Name()); repo != "" && !brewSlices[base] {
+				if repo := formulaRepository(h.fs, keg, n.Name()); repo != "" && !brewSlices[base] {
 					h.inv.Pending = append(h.inv.Pending, Pending{Name: n.Name(), Version: v.Name(), Source: "homebrew",
 						Repository: repo, FoundIn: in})
 					continue
 				}
-				if !hasExecutable(keg) {
+				if !hasExecutable(h.fs, keg) {
 					h.inv.DataOnly = append(h.inv.DataOnly, Component{Name: n.Name(), Version: v.Name(), Source: "homebrew"})
 					continue
 				}
@@ -1682,18 +1845,18 @@ func (h *hostReader) homebrew() {
 // nothing (its executables already read from PATH count).
 func (h *hostReader) kegContents(keg string) (out []found, read bool) {
 	in := h.kegPlace(keg)
-	for _, d := range globAll(filepath.Join(keg, "lib/python3*/site-packages"), filepath.Join(keg, "libexec/lib/python3*/site-packages"),
+	for _, d := range h.fs.glob(filepath.Join(keg, "lib/python3*/site-packages"), filepath.Join(keg, "libexec/lib/python3*/site-packages"),
 		filepath.Join(keg, "libexec/venv/lib/python3*/site-packages"), filepath.Join(keg, "Frameworks/Python.framework/Versions/*/lib/python3*/site-packages")) {
 		got, _ := h.pythonFound(d, in) // a leftover in a keg goes with the keg
 		out = append(out, got...)
 	}
-	for _, d := range globAll(filepath.Join(keg, "lib/node_modules"), filepath.Join(keg, "libexec/lib/node_modules")) {
-		if real, err := filepath.EvalSymlinks(d); err == nil && !h.dirSeen[real] {
+	for _, d := range h.fs.glob(filepath.Join(keg, "lib/node_modules"), filepath.Join(keg, "libexec/lib/node_modules")) {
+		if real, err := h.fs.real(d); err == nil && !h.dirSeen[real] {
 			h.dirSeen[real] = true
-			out = append(out, foundIn(in, nodePackages(d, 0))...)
+			out = append(out, foundIn(in, nodePackagesIn(h.fs, d, 0))...)
 		}
 	}
-	b := h.readBinaries(globAll(filepath.Join(keg, "bin"), filepath.Join(keg, "sbin"), filepath.Join(keg, "libexec/bin")))
+	b := h.readBinaries(h.fs.glob(filepath.Join(keg, "bin"), filepath.Join(keg, "sbin"), filepath.Join(keg, "libexec/bin")))
 	out = append(out, b.goEntries...)
 	out = append(out, b.rustEntries...)
 	return out, len(out) > 0 || b.judged > 0
@@ -1707,8 +1870,8 @@ var formulaSource = regexp.MustCompile(`(?m)^  (?:url|homepage|head)\s+"https?:/
 
 // formulaRepository is the source repository a keg's own formula file names (owner/name, lower-cased), from its
 // top-level url, homepage or head line only: a resource or test block names other projects' files.
-func formulaRepository(keg, formula string) string {
-	raw, err := fsread.ReadFile(filepath.Join(keg, ".brew", formula+".rb"), fsread.MaxConfigFile)
+func formulaRepository(fs rootFS, keg, formula string) string {
+	raw, err := fs.readFile(filepath.Join(keg, ".brew", formula+".rb"), fsread.MaxConfigFile)
 	if err != nil {
 		return ""
 	}
@@ -1776,7 +1939,11 @@ func (inv *Inventory) ResolvePending(products map[string][]string) {
 
 // hasExecutable is whether anything under dir can run: a regular file with an execute bit, or a library.
 // A keg without one (certificates, schemas, headers) is data: there is nothing in it to check.
-func hasExecutable(dir string) bool {
+func hasExecutable(fs rootFS, dir string) bool {
+	dir, ok := fs.confined(dir)
+	if !ok {
+		return true // not read through: not called data
+	}
 	found := false
 	walked := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -1800,9 +1967,9 @@ func hasExecutable(dir string) bool {
 // kegRunnable is whether a keg holds a program or a library where Homebrew puts them (bin, sbin, libexec, lib,
 // Frameworks): an application or data at the keg's top (python@3.9's "Python Launcher 3.app", share/man) is not the
 // formula's product. A keg that could not be read through counts as runnable.
-func kegRunnable(keg string) bool {
+func kegRunnable(fs rootFS, keg string) bool {
 	for _, d := range []string{"bin", "sbin", "libexec", "lib", "Frameworks"} {
-		if _, err := os.Stat(filepath.Join(keg, d)); err == nil && hasExecutable(filepath.Join(keg, d)) {
+		if _, err := fs.stat(filepath.Join(keg, d)); err == nil && hasExecutable(fs, filepath.Join(keg, d)) {
 			return true
 		}
 	}
@@ -1812,17 +1979,17 @@ func kegRunnable(keg string) bool {
 // brewVersions are formulae whose upstream (and NVD) numbers releases differently from the formula's version, with
 // where the keg records upstream's: llama.cpp's formula is tagged 0.8.0, its CVEs name builds (b3561), and its
 // CMake package config records the build number. Without that record the formula's version is sent.
-var brewVersions = map[string]func(keg string) string{
-	"llama.cpp": func(keg string) string {
-		return cmakeBuild(filepath.Join(keg, "lib/cmake/llama/llama-config.cmake"), "LLAMA_BUILD_NUMBER")
+var brewVersions = map[string]func(fs rootFS, keg string) string{
+	"llama.cpp": func(fs rootFS, keg string) string {
+		return cmakeBuild(fs, filepath.Join(keg, "lib/cmake/llama/llama-config.cmake"), "LLAMA_BUILD_NUMBER")
 	},
 }
 
 // brewVersion is the version a formula's product is sent with: the keg's own record of upstream's when
 // brewVersions has one, else the formula's.
-func brewVersion(base, keg, formulaVersion string) string {
+func brewVersion(fs rootFS, base, keg, formulaVersion string) string {
 	if read, ok := brewVersions[base]; ok {
-		if v := read(keg); v != "" {
+		if v := read(fs, keg); v != "" {
 			return v
 		}
 	}
@@ -1830,8 +1997,8 @@ func brewVersion(base, keg, formulaVersion string) string {
 }
 
 // cmakeBuild reads set(<variable> <n>) from a CMake file as the build bNNNN.
-func cmakeBuild(path, variable string) string {
-	raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+func cmakeBuild(fs rootFS, path, variable string) string {
+	raw, err := fs.readFile(path, fsread.MaxConfigFile)
 	if err != nil {
 		return ""
 	}
@@ -2009,7 +2176,7 @@ func executableMagic(path string) bool {
 // appInfo reads the string values of an Info.plist's top-level dictionary. Binary property lists are converted
 // with plutil, which every macOS has; it reads the property list from its standard input, the bytes already read.
 func (h *hostReader) appInfo(path string) map[string]string {
-	raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+	raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 	if err != nil {
 		return nil
 	}
@@ -2287,24 +2454,27 @@ func fixLine(f Fix) string {
 //	           vulnx:go_packages  for a Go module or the standard library: a JSON list of its import paths
 //	                              compiled into the executables carrying this version (their union, from the
 //	                              function name table); absent when some executable's table could not be read
-//	host       vulnx:host_os      darwin, linux
-//	           vulnx:host_arch    arm64, amd64 (absent for a mounted root)
+//
+// A folder scan's SBOM also carries, on every component, how its lockfiles depend on it (vulnx:scope,
+// vulnx:manifest, vulnx:parent, vulnx:graph_note), the components that are not checked (vulnx:skipped), the native
+// libraries its packages bundle (vulnx:native) and the container images it names, with the graph in
+// "dependencies", and its metadata says what it does not cover (vulnx:not_read, vulnx:skipped_paths,
+// vulnx:resolve_run): see sbomfolder.go.
+//
+//	host       vulnx:host_os      darwin, linux (a host scan's)
+//	           vulnx:host_arch    arm64, amd64 (a host scan's; absent for a mounted root)
 //	           vulnx:place        each place as JSON: name, path, kind, fix, owner_app, keg_linked
+//	metadata   vulnx:not_read     each thing not read (repeated)
 func (inv Inventory) CycloneDX(now time.Time) ([]byte, error) {
-	type property struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
-	}
-	type component struct {
-		Type       string     `json:"type"`
-		BOMRef     string     `json:"bom-ref"`
-		Group      string     `json:"group,omitempty"`
-		Name       string     `json:"name"`
-		Version    string     `json:"version,omitempty"`
-		PURL       string     `json:"purl,omitempty"`
-		CPE        string     `json:"cpe,omitempty"`
-		Properties []property `json:"properties,omitempty"`
-	}
+	raw, _, err := inv.SBOM(now, "")
+	return raw, err
+}
+
+// SBOM is CycloneDX with the number of components it lists. name is a folder scan's metadata component name (the
+// folder's base name; "folder" when empty); a host scan's is its OS.
+func (inv Inventory) SBOM(now time.Time, name string) ([]byte, int, error) {
+	type property = cdxProperty
+	type component = cdxComponent
 	components := make([]component, 0, len(inv.Entries))
 	named := map[string]string{} // masked place name -> its label
 	for _, e := range inv.Entries {
@@ -2352,18 +2522,29 @@ func (inv Inventory) CycloneDX(now time.Time) ([]byte, error) {
 		if pkgs := inv.GoPackages[e]; len(pkgs) > 0 && !inv.goPackagesUnknown[e] {
 			value, err := json.Marshal(pkgs)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			c.Properties = append(c.Properties, property{"vulnx:go_packages", string(value)})
 		}
+		if inv.folder {
+			c.Properties = append(c.Properties, inv.depProperties(e, inv.EntrySource[e])...)
+		}
 		components = append(components, c)
+	}
+	var dependencies []cdxDependency
+	if inv.folder {
+		components, dependencies = inv.folderComponents(components)
 	}
 	labels := make([]string, 0, len(named))
 	for label := range named {
 		labels = append(labels, label)
 	}
 	sort.Strings(labels)
+	// the graph's root keeps the bom-ref "host" for a folder too: readers take metadata.component's bom-ref as it
 	subject := map[string]any{"type": "device", "bom-ref": "host", "name": inv.OS}
+	if inv.folder {
+		subject["type"], subject["name"] = "application", folderSubject(name)
+	}
 	var places []property
 	for _, name := range labels {
 		label := named[name]
@@ -2379,31 +2560,44 @@ func (inv Inventory) CycloneDX(now time.Time) ([]byte, error) {
 		}
 		value, err := json.Marshal(place)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		places = append(places, property{"vulnx:place", string(value)})
 	}
 	var host []property
-	if inv.HostOS != "" {
+	if inv.HostOS != "" && !inv.folder { // the machine that ran a folder scan is no part of the folder
 		host = append(host, property{"vulnx:host_os", inv.HostOS})
 	}
-	if inv.HostArch != "" {
+	if inv.HostArch != "" && !inv.folder {
 		host = append(host, property{"vulnx:host_arch", inv.HostArch})
 	}
 	if all := append(host, places...); len(all) > 0 {
 		subject["properties"] = all
 	}
-	return json.MarshalIndent(map[string]any{
+	metadata := map[string]any{
+		"timestamp": now.UTC().Format(time.RFC3339),
+		"tools":     []map[string]string{{"name": "vulnx"}},
+		"component": subject,
+	}
+	coverage, err := inv.coverageProperties(len(components))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(coverage) > 0 {
+		metadata["properties"] = coverage
+	}
+	doc := map[string]any{
 		"bomFormat":   "CycloneDX",
 		"specVersion": "1.5",
 		"version":     1,
-		"metadata": map[string]any{
-			"timestamp": now.UTC().Format(time.RFC3339),
-			"tools":     []map[string]string{{"name": "vulnx"}},
-			"component": subject,
-		},
-		"components": components,
-	}, "", "  ")
+		"metadata":    metadata,
+		"components":  components,
+	}
+	if len(dependencies) > 0 {
+		doc["dependencies"] = dependencies
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	return raw, len(components), err
 }
 
 // electronContents is what an application built on the Electron framework carries with an exact identifier: the
@@ -2417,11 +2611,11 @@ func (h *hostReader) electronContents(bundle string) []string {
 	if version == "" {
 		return nil
 	}
-	out := []string{"pkg:npm/electron@" + url.PathEscape(version)}
+	out := []string{"pkg:npm/electron@" + purlVersion(version)}
 	res := filepath.Join(bundle, "Contents/Resources")
 	out = append(out, asarPackages(filepath.Join(res, "app.asar"))...)
-	out = append(out, nodePackages(filepath.Join(res, "app.asar.unpacked/node_modules"), 0)...)
-	return append(out, nodePackages(filepath.Join(res, "app/node_modules"), 0)...)
+	out = append(out, nodePackagesIn(h.fs, filepath.Join(res, "app.asar.unpacked/node_modules"), 0)...)
+	return append(out, nodePackagesIn(h.fs, filepath.Join(res, "app/node_modules"), 0)...)
 }
 
 // asarPackages reads the npm packages inside an asar archive without unpacking it: the archive starts with a JSON
@@ -2515,11 +2709,18 @@ func packageDir(dirs []string) bool {
 	return false
 }
 
+// purlVersion is a version as a purl carries it: percent-encoded, '+' included (%2B), as purl-spec writes it. A
+// bare '+' reads as a space to a form decoder, so "1.2+dfsg" and "v2.0.0+incompatible" are sent as 1.2%2Bdfsg and
+// v2.0.0%2Bincompatible.
+func purlVersion(v string) string {
+	return strings.ReplaceAll(url.PathEscape(v), "+", "%2B")
+}
+
 func npmPurl(name, version string) string {
 	if strings.HasPrefix(name, "@") {
 		name = "%40" + strings.TrimPrefix(name, "@")
 	}
-	return fmt.Sprintf("pkg:npm/%s@%s", name, url.PathEscape(version))
+	return fmt.Sprintf("pkg:npm/%s@%s", name, purlVersion(version))
 }
 
 // DropUnknownProducts takes out of a checked result the products SecurityContext does not know (an item it marks

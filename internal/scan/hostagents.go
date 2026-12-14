@@ -73,11 +73,11 @@ func (h *hostReader) agentSurface(servers []mcpServer) {
 	for _, dir := range h.glob(h.inHomes(".vscode/extensions", ".vscode-insiders/extensions", ".vscode-oss/extensions",
 		".cursor/extensions", ".windsurf/extensions")...) {
 		label := h.label(dir)
-		fromFile := sideloaded(dir)
-		for _, e := range editorExtensions(dir) {
+		fromFile := sideloaded(h.fs, dir)
+		for _, e := range editorExtensions(h.fs, dir) {
 			h.inv.AgentSurface = append(h.inv.AgentSurface, AgentItem{Kind: "extension", Name: e.id, Version: e.version, Where: label})
 			publisher, name, _ := strings.Cut(e.id, ".")
-			entry := "pkg:vscode-extension/" + url.PathEscape(publisher) + "/" + url.PathEscape(name) + "@" + url.PathEscape(e.version)
+			entry := "pkg:vscode-extension/" + url.PathEscape(publisher) + "/" + url.PathEscape(name) + "@" + purlVersion(e.version)
 			if !slices.Contains(h.inv.Extensions, entry) {
 				h.inv.Extensions = append(h.inv.Extensions, entry)
 			}
@@ -133,13 +133,13 @@ func (h *hostReader) agentSurface(servers []mcpServer) {
 }
 
 // sideloaded is the extensions an editor recorded as installed from a file (extensions.json, metadata.source).
-func sideloaded(dir string) map[string]bool {
+func sideloaded(fs rootFS, dir string) map[string]bool {
 	var list []struct {
 		Identifier struct{ ID string }
 		Metadata   struct{ Source string }
 	}
 	out := map[string]bool{}
-	raw, err := fsread.ReadFile(filepath.Join(dir, "extensions.json"), fsread.MaxConfigFile)
+	raw, err := fs.readFile(filepath.Join(dir, "extensions.json"), fsread.MaxConfigFile)
 	if err != nil || json.Unmarshal(raw, &list) != nil {
 		return out
 	}
@@ -159,13 +159,13 @@ var (
 
 // remoteSpec reports a package runner given a git or URL source instead of a package name.
 func remoteSpec(command []string) bool {
-	return slices.ContainsFunc(command[1:], gitSpec.MatchString)
+	return len(command) > 1 && slices.ContainsFunc(command[1:], gitSpec.MatchString)
 }
 
 // unverifiedSource says where a package runner's command fetches from when that is a git or URL source or a
 // registry other than the ecosystem's own; "" otherwise. The source's host is named, never its credentials.
 func unverifiedSource(command []string) string {
-	if runners[filepath.Base(command[0])].eco == "" {
+	if len(command) == 0 || runners[filepath.Base(command[0])].eco == "" {
 		return ""
 	}
 	args := command[1:]
@@ -217,7 +217,7 @@ func (h *hostReader) skills() {
 		var installed struct {
 			Plugins map[string][]struct{ Version string }
 		}
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err != nil || json.Unmarshal(raw, &installed) != nil {
 			continue
 		}
@@ -233,7 +233,7 @@ func (h *hostReader) skills() {
 		}
 	}
 	for _, path := range h.glob(h.inHomes(".codex/config.toml", ".codex-*/config.toml")...) {
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err != nil {
 			continue
 		}
@@ -277,6 +277,10 @@ const (
 func (h *hostReader) scan(root, kind, name, where string) {
 	found := map[string]string{}
 	files, total := 0, int64(0)
+	root, ok := h.fs.confined(root) // under a mounted root, walked where it resolves inside it
+	if !ok {
+		return
+	}
 	walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		switch {
 		case err != nil:
@@ -288,7 +292,7 @@ func (h *hostReader) scan(root, kind, name, where string) {
 		case files >= skillFilesCap || total >= skillBytesCap:
 			return filepath.SkipAll
 		}
-		raw, err := fsread.ReadFile(p, skillFileCap)
+		raw, err := h.fs.readFile(p, skillFileCap)
 		if err != nil {
 			return nil
 		}
@@ -361,7 +365,7 @@ func (h *hostReader) hooks() {
 		}
 		seen[path] = true
 		var f struct{ Hooks map[string][]command }
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err != nil || json.Unmarshal(stripJSONComments(raw), &f) != nil {
 			continue
 		}
@@ -403,13 +407,13 @@ func (h *hostReader) approvals() {
 		var s struct {
 			Permissions struct{ DefaultMode string }
 		}
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err == nil && json.Unmarshal(stripJSONComments(raw), &s) == nil && s.Permissions.DefaultMode == "bypassPermissions" {
 			h.risk(Risk{"approvals_off", "agent", "Claude Code", h.label(path), "permissions.defaultMode is bypassPermissions: every session runs tools without asking"})
 		}
 	}
 	for _, path := range h.glob(h.inHomes(".codex/config.toml")...) {
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err == nil && codexNever.Match(raw) && codexDanger.Match(raw) {
 			h.risk(Risk{"approvals_off", "agent", "Codex", h.label(path), "approval_policy is never with sandbox_mode danger-full-access: commands run unasked and unconfined"})
 		}
@@ -465,6 +469,9 @@ func extensionName(entry string) (name, version string) {
 	body, version, _ = strings.Cut(body, "@")
 	if u, err := url.PathUnescape(strings.Replace(body, "/", ".", 1)); err == nil {
 		body = u
+	}
+	if u, err := url.PathUnescape(version); err == nil {
+		version = u
 	}
 	return strings.ToLower(body), version
 }

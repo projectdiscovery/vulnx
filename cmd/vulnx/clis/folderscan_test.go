@@ -3,18 +3,23 @@ package clis
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
 	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
+	"github.com/spf13/pflag"
 )
 
 // folderServer answers a compact check: lodash affected (high, a public exploit), anything else clean.
@@ -284,5 +289,95 @@ func TestFolderImages(t *testing.T) {
 	}
 	if strings.Contains(out, "Images ") || strings.Contains(out, "git, local or unpinned") {
 		t.Errorf("--images: the unscanned line or images counted as dependencies:\n%s", out)
+	}
+}
+
+// failingTransport fails the test on any HTTP request made through it.
+type failingTransport struct{ t *testing.T }
+
+func (f failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.t.Errorf("--offline made a request: %s %s", r.Method, r.URL)
+	return nil, errors.New("no network in an offline scan")
+}
+
+// TestFolderOfflineSendsNothing runs vulnx scan <folder> --offline as the command line does, with every way out
+// of the process failing the test: the default HTTP transport, the DNS resolver and the API client (pointed at a
+// server that fails on any request). It reads the folder, writes the SBOM and the JSON, and never runs the update
+// check either.
+func TestFolderOfflineSendsNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("--offline reached the API: %s %s", r.Method, r.URL)
+	}))
+	defer srv.Close()
+	client, err := vulnx.New(vulnx.WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedClient, savedTransport, savedResolver := vulnxClient, http.DefaultTransport, net.DefaultResolver
+	t.Cleanup(func() {
+		vulnxClient, http.DefaultTransport, net.DefaultResolver = savedClient, savedTransport, savedResolver
+		for _, fs := range []*pflag.FlagSet{scanCmd.Flags(), rootCmd.PersistentFlags()} {
+			fs.VisitAll(func(f *pflag.Flag) {
+				if f.Changed {
+					if err := f.Value.Set(f.DefValue); err != nil {
+						t.Error(err)
+					}
+					f.Changed = false
+				}
+			})
+		}
+		versionShown = false
+	})
+	vulnxClient = client
+	http.DefaultTransport = failingTransport{t}
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(_ context.Context, network, address string) (net.Conn, error) {
+		t.Errorf("--offline resolved a name through %s %s", network, address)
+		return nil, errors.New("no network in an offline scan")
+	}}
+	versionShown = false
+	dir := folderFixture(t)
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM alpine:3.20\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	sbom, result := filepath.Join(out, "app.cdx.json"), filepath.Join(out, "app.json")
+	rootCmd.SetArgs([]string{"scan", dir, "--offline", "--sbom=" + sbom, "-o", result})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if versionShown {
+		t.Error("--offline ran the update check")
+	}
+	raw, err := os.ReadFile(sbom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"pkg:npm/lodash@4.17.20"`, `"vulnx:skip_reason"`, `"vulnx:image/alpine:3.20"`, `"dependencies"`} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("the SBOM has no %s:\n%s", want, raw)
+		}
+	}
+	raw, err = os.ReadFile(result)
+	if err != nil || !bytes.Contains(raw, []byte(`"folder": {`)) || bytes.Contains(raw, []byte(`"status"`)) {
+		t.Errorf("%v\n%s", err, raw)
+	}
+}
+
+// TestRenderFolderOffline draws an offline folder scan: what each source read, the graph's split and what was
+// not checked, and no finding.
+func TestRenderFolderOffline(t *testing.T) {
+	inv, err := scan.Folder(t.Context(), folderFixture(t), scan.FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := renderFolderOffline(inv, scanSource{input: "app", start: time.Now()}, renderer.NoColorConfig())
+	for _, want := range []string{"Offline: read here, nothing checked or sent", "package-lock.json", "api/requirements.txt",
+		"Graph          1 direct, 0 transitive, 1 unknown", "Not checked    1 component kept in the SBOM: 1 no version pinned"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "affected") {
+		t.Errorf("an offline scan shows a finding:\n%s", out)
 	}
 }

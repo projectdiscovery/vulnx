@@ -266,7 +266,31 @@ func (c *Client) checkPackages(ctx context.Context, entries []string, mode check
 	for i, e := range entries {
 		norm[i] = NormalizeCheckEntry(e)
 	}
-	return c.checkChunk(ctx, norm, mode)
+	res, err := c.checkChunk(ctx, norm, mode)
+	sentInputs(&res, norm)
+	return res, err
+}
+
+// sentInputs gives each item the input as it was sent. The API may echo a purl in another spelling of the same
+// version ('+' for %2B), and callers find an item's package by the exact string they sent.
+func sentInputs(res *StackResult, sent []string) {
+	byKey := make(map[string]string, len(sent))
+	for _, e := range sent {
+		byKey[plusKey(e)] = e
+	}
+	for i, it := range res.Items {
+		if e, ok := byKey[plusKey(it.Input)]; ok {
+			res.Items[i].Input = e
+		}
+	}
+}
+
+// plusKey is a purl with its %2B written '+', so two spellings of one version compare equal.
+func plusKey(s string) string {
+	if !strings.HasPrefix(s, "pkg:") {
+		return s
+	}
+	return strings.NewReplacer("%2B", "+", "%2b", "+").Replace(s)
 }
 
 // checkChunk posts a list and reads the whole answer. An answer cut at the API's response size carries a cursor:

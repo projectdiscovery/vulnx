@@ -56,7 +56,7 @@ func TestExpandImageVarsUnknownEnvironment(t *testing.T) {
 
 func TestComposeImagesRequiredVariable(t *testing.T) {
 	raw := "services:\n  web:\n    image: registry.example.com/app:${TAG:?set TAG}\n"
-	refs, unresolved, err := composeImages([]byte(raw))
+	refs, unresolved, err := composeImages([]byte(raw), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

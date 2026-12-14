@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -189,7 +188,7 @@ func goModulePrefixes(bi *buildinfo.BuildInfo) []goModulePrefix {
 			if m.Replace != nil {
 				target = m.Replace.Path
 			}
-			entry = fmt.Sprintf("pkg:golang/%s@%s", target, url.PathEscape(version))
+			entry = fmt.Sprintf("pkg:golang/%s@%s", target, purlVersion(version))
 		}
 		out = append(out, goModulePrefix{path: path, entry: entry})
 	}
@@ -204,7 +203,7 @@ func goPackagesByEntry(bi *buildinfo.BuildInfo, packages map[string]bool) map[st
 	std := ""
 	if v := strings.TrimPrefix(bi.GoVersion, "go"); v != "" {
 		v, _, _ = strings.Cut(v, " ")
-		std = "pkg:golang/stdlib@" + url.PathEscape(v)
+		std = "pkg:golang/stdlib@" + purlVersion(v)
 	}
 	out := map[string][]string{}
 	for p := range packages {

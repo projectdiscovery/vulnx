@@ -205,6 +205,9 @@ func (h *hostReader) mcpServers() (out []mcpServer) {
 				out = append(out, mcpServer{name: s.name, config: label, url: s.url})
 				continue
 			}
+			if len(s.command) == 0 || s.command[0] == "" { // neither a command nor a url vulnx reads: skipped
+				continue
+			}
 			m := mcpServer{name: s.name, config: label, command: s.command}
 			m.spec, m.purl, m.reason = h.runnerEntry(filepath.Dir(path), s.command)
 			out = append(out, m)
@@ -212,12 +215,12 @@ func (h *hostReader) mcpServers() (out []mcpServer) {
 	}
 	for _, hn := range harnesses(h.goos) {
 		for _, path := range h.glob(h.inHomes(hn.mcp...)...) {
-			if raw, err := fsread.ReadFile(path, fsread.MaxConfigFile); err == nil {
+			if raw, err := h.fs.readFile(path, fsread.MaxConfigFile); err == nil {
 				read(path, launches(path, raw))
 			}
 		}
 		for _, path := range h.glob(h.inHomes(hn.mcpTOML...)...) {
-			raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+			raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 			if err != nil {
 				continue
 			}
@@ -252,7 +255,7 @@ func (h *hostReader) packageEntry(from, eco, spec string) (string, string, strin
 	case eco == "npm":
 		return spec, npmPurl(name, version), ""
 	}
-	return spec, "pkg:pypi/" + pypiNameSep.ReplaceAllString(strings.ToLower(name), "-") + "@" + version, ""
+	return spec, "pkg:pypi/" + purlSegment(pypiNameSep.ReplaceAllString(strings.ToLower(name), "-")) + "@" + purlVersion(version), ""
 }
 
 // loadedPackage is a package a harness loads into itself by name (OpenCode's `plugin` list).
@@ -261,7 +264,7 @@ type loadedPackage struct{ harness, config, spec, purl, reason string }
 func (h *hostReader) loadedPackages() (out []loadedPackage) {
 	for _, hn := range harnesses(h.goos) {
 		for _, path := range h.glob(h.inHomes(hn.plugins...)...) {
-			raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+			raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 			if err != nil {
 				continue
 			}

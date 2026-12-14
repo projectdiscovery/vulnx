@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/vulnx/v2"
 	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 )
@@ -66,18 +67,35 @@ func writeHostReportJSON(inv scan.Inventory, res vulnx.StackResult) (string, err
 // vulnx-host-<date>.cdx.json in the working directory, replacing the same day's; a path given is never
 // overwritten, as with -o.
 func writeHostSBOM(path string, inv scan.Inventory) (string, error) {
-	raw, err := inv.CycloneDX(time.Now())
+	raw, err := sbomBytes(inv, "")
 	if err != nil {
 		return "", err
 	}
 	if path == "" || path == "auto" {
 		return writeDated(".cdx.json", raw)
 	}
+	return writeNamedSBOM(path, raw)
+}
+
+// writeNamedSBOM writes an SBOM to the file --sbom names, which must not exist yet, and returns its absolute path.
+func writeNamedSBOM(path string, raw []byte) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
 	return abs, writeNewFile(abs, raw)
+}
+
+// sbomBytes is the inventory's CycloneDX SBOM (name: a folder scan's folder name), with a warning when it lists
+// more components than some SBOM readers accept: it is written whole all the same.
+func sbomBytes(inv scan.Inventory, name string) ([]byte, error) {
+	raw, n, err := inv.SBOM(time.Now(), name)
+	if err == nil && n > scan.MaxSBOMComponents {
+		// at the default level, which hides gologger's warnings
+		gologger.Info().Label("WRN").Msgf("the SBOM lists %s components, more than the %s some SBOM readers accept (they refuse it whole); it is written whole all the same",
+			formatNumber(n), formatNumber(scan.MaxSBOMComponents))
+	}
+	return raw, err
 }
 
 // writeDated writes vulnx-host-<date><suffix> in the working directory, replacing the same day's, and returns its

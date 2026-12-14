@@ -29,7 +29,7 @@ func (h *hostReader) localModels() {
 	engines := 0
 	for _, dir := range h.glob(h.inHomes(".lmstudio/extensions/backends/*")...) {
 		var manifest struct{ Version, Engine string }
-		raw, err := fsread.ReadFile(filepath.Join(dir, "backend-manifest.json"), fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(filepath.Join(dir, "backend-manifest.json"), fsread.MaxConfigFile)
 		if err != nil || json.Unmarshal(raw, &manifest) != nil || manifest.Engine == "" || manifest.Version == "" {
 			continue
 		}
@@ -51,7 +51,7 @@ func (h *hostReader) localModels() {
 		if m.dir == "" {
 			continue
 		}
-		f := modelFindings(m.dir)
+		f := modelFindings(h.fs, m.dir)
 		switch {
 		case f.imports != "":
 			h.risk(Risk{"model_runs_commands", "model", m.name, m.where, f.imports})
@@ -85,7 +85,7 @@ func (h *hostReader) modelStores() []localModel {
 		out = append(out, localModel{name: name, where: h.label(filepath.Dir(dir)), dir: filepath.Join(dir, "snapshots")})
 	}
 	for _, dir := range h.glob(h.inHomes(".lmstudio/models/*/*", ".cache/lm-studio/models/*/*")...) {
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		if info, err := h.fs.stat(dir); err == nil && info.IsDir() {
 			out = append(out, localModel{name: filepath.Base(filepath.Dir(dir)) + "/" + filepath.Base(dir), where: h.label(filepath.Dir(filepath.Dir(dir))), dir: dir})
 		}
 	}
@@ -116,11 +116,16 @@ const modelFilesCap = 5000
 
 // modelFindings reads a model's files: which are pickles and what those import, and whether the model ships
 // Python its configuration names as its own classes (auto_map: run when loaded with remote code trusted).
-func modelFindings(root string) modelFinding {
+func modelFindings(fs rootFS, root string) modelFinding {
 	var f modelFinding
 	var pickles, python []string
 	automap := false
 	seen := 0
+	snapshots := strings.Contains(filepath.ToSlash(root), "/snapshots")
+	root, ok := fs.confined(root) // under a mounted root, walked where it resolves inside it
+	if !ok {
+		return f
+	}
 	walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -133,12 +138,12 @@ func modelFindings(root string) modelFinding {
 			rel = d.Name()
 		}
 		rel = filepath.ToSlash(rel) // a report names paths with / on every system
-		if i := strings.Index(rel, "/"); i > 0 && strings.Contains(filepath.ToSlash(root), "/snapshots") {
+		if i := strings.Index(rel, "/"); i > 0 && snapshots {
 			rel = rel[i+1:] // a snapshot's revision is not part of the file's name
 		}
 		switch ext := strings.ToLower(filepath.Ext(p)); {
 		case pickleExt[ext]:
-			isPickle, imports := pickleImports(p)
+			isPickle, imports := pickleImports(fs, p)
 			if imports != "" && f.imports == "" {
 				f.imports = rel + " imports " + imports + " when loaded"
 			}
@@ -148,7 +153,7 @@ func modelFindings(root string) modelFinding {
 		case ext == ".py":
 			python = append(python, rel)
 		case d.Name() == "config.json":
-			if raw, err := fsread.ReadFile(p, fsread.MaxConfigFile); err == nil && bytes.Contains(raw, []byte(`"auto_map"`)) {
+			if raw, err := fs.readFile(p, fsread.MaxConfigFile); err == nil && bytes.Contains(raw, []byte(`"auto_map"`)) {
 				automap = true
 			}
 		}
@@ -195,8 +200,8 @@ const (
 
 // pickleImports reports whether a file is a pickle (a raw one, or the archive PyTorch saves, whose data.pkl is one)
 // and, when its pickle imports something that runs commands, what ("os.system").
-func pickleImports(path string) (isPickle bool, imports string) {
-	file, err := fsread.Open(path)
+func pickleImports(fs rootFS, path string) (isPickle bool, imports string) {
+	file, err := fs.open(path)
 	if err != nil {
 		return false, ""
 	}
@@ -304,7 +309,7 @@ func (h *hostReader) exposedRuntimes() {
 	files = append(files, "etc/systemd/system/ollama.service", "etc/systemd/system/ollama.service.d/*.conf", "etc/default/ollama",
 		"usr/lib/systemd/system/ollama.service", "Library/LaunchDaemons/*ollama*.plist")
 	for _, path := range h.glob(files...) {
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err != nil {
 			continue
 		}
@@ -332,7 +337,7 @@ func (h *hostReader) exposedRuntimes() {
 	}
 	for _, path := range h.glob(h.inHomes(".lmstudio/.internal/http-server.json")...) {
 		var server struct{ Host string }
-		raw, err := fsread.ReadFile(path, fsread.MaxConfigFile)
+		raw, err := h.fs.readFile(path, fsread.MaxConfigFile)
 		if err == nil && json.Unmarshal(raw, &server) == nil && server.Host != "" && !loopback(server.Host) {
 			h.risk(Risk{"exposed", "runtime", "LM Studio", h.label(path),
 				"its server listens on " + server.Host + ": anyone on the network who reaches the port can use the loaded models"})

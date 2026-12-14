@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -98,7 +99,7 @@ packages:
     version: 1.0.0
 `,
 			[]string{"pkg:npm/%40babel/core@7.22.0", "pkg:npm/lodash@4.17.20", "pkg:npm/react-dom@18.2.0"},
-			[]string{"r: a tarball URL"}},
+			[]string{"r: a git dependency"}},
 		{"pnpm-lock.yaml", `lockfileVersion: '9.0'
 packages:
   lodash@4.17.20:
@@ -132,7 +133,7 @@ numpy
 pkg @ https://example.org/pkg-1.0.tar.gz
 `,
 			[]string{"pkg:pypi/django@3.2.0", "pkg:pypi/requests@2.25.1", "pkg:pypi/urllib3@1.26.4"},
-			[]string{"flask: no version pinned", "git+https://github.com/o/r.git#egg=r: an editable install", "numpy: no version pinned", "pkg: a URL or local path"}},
+			[]string{"flask: no version pinned", "numpy: no version pinned", "pkg: a URL or local path", "r: an editable install"}},
 		{"Pipfile.lock", `{"_meta": {}, "default": {"Django": {"version": "==3.2.0"}, "mylib": {"git": "https://github.com/o/r.git"}},
 			"develop": {"pytest": {"version": "==7.0.0"}}}`,
 			[]string{"pkg:pypi/django@3.2.0", "pkg:pypi/pytest@7.0.0"}, []string{"mylib: a git dependency"}},
@@ -297,7 +298,8 @@ BUNDLED WITH
 
 func TestLockParserFor(t *testing.T) {
 	for name, want := range map[string]bool{"requirements.txt": true, "requirements-dev.txt": true, "requirements.in": false,
-		"package.json": false, "go.sum": false, "Cargo.lock": true} {
+		"package.json": false, "go.sum": false, "Cargo.lock": true, "packages.lock.json": true, "gradle.lockfile": true,
+		"buildscript-gradle.lockfile": true, "pom.xml": false} {
 		if got := lockParserFor(name) != nil; got != want {
 			t.Errorf("%s: %v", name, got)
 		}
@@ -351,5 +353,41 @@ func TestLockParsersMatchServer(t *testing.T) {
 		if strings.Join(got, " ") != want {
 			t.Errorf("%s:\n local  %s\n server %s", files[0], strings.Join(got, " "), want)
 		}
+	}
+}
+
+func TestRequirementReferences(t *testing.T) {
+	raw := strings.Join([]string{
+		"https://example.com/dl/pkg_one-1.0.tar.gz",
+		"git+https://github.com/o/repo.git#egg=foo",
+		"git+ssh://git@github.com/o/other.git@v1.2",
+		"./local/pkg",
+		"file:///opt/wheels/wheely-2.0-py3-none-any.whl",
+		"-e git+https://github.com/o/r.git#egg=bar",
+		"-e ./editable_a",
+		"--editable ./editable_b",
+		"--editable=./editable_c",
+		"named @ https://example.com/named.zip",
+		"django==3.2.0",
+	}, "\n")
+	r, err := parseRequirements([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"pkg_one": "a URL or local path", "foo": "a URL or local path", "other": "a URL or local path",
+		"pkg": "a URL or local path", "wheely": "a URL or local path", "bar": "an editable install",
+		"editable_a": "an editable install", "editable_b": "an editable install", "editable_c": "an editable install",
+		"named": "a URL or local path",
+	}
+	got := map[string]string{}
+	for _, c := range r.skipped {
+		got[c.Name] = c.Reason
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("skipped = %v\nwant      %v", got, want)
+	}
+	if !slices.Equal(r.entries, []string{"pkg:pypi/django@3.2.0"}) {
+		t.Errorf("entries = %v", r.entries)
 	}
 }

@@ -23,7 +23,7 @@ FROM gcr.io/distroless/static@sha256:aa11bb
 FROM ${REGISTRY}/tools:1
 FROM ${MISSING:-alpine:3.20}
 from Builder
-`))
+`), nil)
 	if want := []string{"golang:1.22-alpine", "debian:12-slim", "gcr.io/distroless/static@sha256:aa11bb", "alpine:3.20"}; !slices.Equal(refs, want) {
 		t.Errorf("refs %q, want %q", refs, want)
 	}
@@ -51,7 +51,7 @@ func TestComposeImages(t *testing.T) {
     image: nginx:${NGINX-1.27}
   again:
     image: postgres:16
-`))
+`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestComposeImages(t *testing.T) {
 	if want := []string{"${REGISTRY}/private:1"}; !slices.Equal(unresolved, want) {
 		t.Errorf("unresolved %q, want %q", unresolved, want)
 	}
-	if _, _, err := composeImages([]byte("services: [")); err == nil {
+	if _, _, err := composeImages([]byte("services: ["), nil); err == nil {
 		t.Error("a broken compose file")
 	}
 }
@@ -83,8 +83,67 @@ func TestImageFileNames(t *testing.T) {
 
 // TestDockerfileCRLF reads a Dockerfile with Windows line endings, continued lines included.
 func TestDockerfileCRLF(t *testing.T) {
-	refs, _ := dockerfileImages([]byte("ARG V=3.20\r\nFROM alpine:${V} AS b\r\nRUN a \\\r\n  && b\r\nFROM b\r\n"))
+	refs, _ := dockerfileImages([]byte("ARG V=3.20\r\nFROM alpine:${V} AS b\r\nRUN a \\\r\n  && b\r\nFROM b\r\n"), nil)
 	if !slices.Equal(refs, []string{"alpine:3.20"}) {
 		t.Errorf("%q", refs)
+	}
+}
+
+// TestFolderComposeImages: a Compose file's variables come from the .env beside it, a Dockerfile it builds gets its
+// build arguments, and an image that a service in it builds, or that is never pulled, is not listed.
+func TestFolderComposeImages(t *testing.T) {
+	fakeHome(t)
+	root := writeTree(t, map[string]string{
+		"docker-compose.yml": `services:
+  snuba:
+    image: $SNUBA_IMAGE
+  sentry:
+    image: "${SENTRY_IMAGE}"
+  clickhouse:
+    build:
+      context: ./clickhouse
+      args:
+        BASE_IMAGE: "${CH_BASE:-clickhouse/clickhouse-server:26.8}"
+        UNUSED: x
+  relay:
+    build:
+      context: relay
+      dockerfile: relay.Dockerfile
+      args: ["RELAY_BASE=getsentry/relay:1", "FROM_ENV"]
+  base:
+    build: .
+    image: warehouse:docker-compose
+  web:
+    image: warehouse:docker-compose
+  local:
+    image: mine:dev
+    pull_policy: never
+  db:
+    image: postgres:16
+`,
+		".env":                   "# comment\nSNUBA_IMAGE=ghcr.io/getsentry/snuba:nightly\nexport SENTRY_IMAGE=\"ghcr.io/getsentry/sentry:nightly\" # c\nDEBIAN=debian\nFROM_ENV=${DEBIAN}:12\nLATER=$UNSET/x\n",
+		"aaa/Dockerfile":         "FROM ${BASE_IMAGE}\n", // built by nothing: stays unresolved
+		"clickhouse/Dockerfile":  "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n",
+		"relay/relay.Dockerfile": "ARG RELAY_BASE=wrong:0\nARG FROM_ENV\nFROM ${RELAY_BASE}\nFROM ${FROM_ENV}\n",
+		"Dockerfile":             "FROM python:3.12\n",
+	})
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, im := range inv.Images {
+		got[im.Ref] = im.Unresolved
+	}
+	want := map[string]bool{"${BASE_IMAGE}": true, "clickhouse/clickhouse-server:26.8": false, "getsentry/relay:1": false,
+		"debian:12": false, "python:3.12": false, "ghcr.io/getsentry/snuba:nightly": false,
+		"ghcr.io/getsentry/sentry:nightly": false, "postgres:16": false}
+	if len(got) != len(want) {
+		t.Errorf("images %v\nwant %v", got, want)
+	}
+	for ref, open := range want {
+		if o, ok := got[ref]; !ok || o != open {
+			t.Errorf("image %s: %v, %v", ref, o, ok)
+		}
 	}
 }

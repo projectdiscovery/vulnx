@@ -29,8 +29,9 @@ type ignoreFile struct {
 	patterns []ignorePattern
 }
 
-// parseIgnore reads an ignore file whose patterns are relative to base.
-func parseIgnore(base string, raw []byte) ignoreFile {
+// parseIgnore reads an ignore file whose patterns are relative to base; foldCase matches them ignoring case, as git
+// does with core.ignorecase.
+func parseIgnore(base string, raw []byte, foldCase bool) ignoreFile {
 	f := ignoreFile{base: filepath.ToSlash(base)}
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	for sc.Scan() {
@@ -62,6 +63,9 @@ func parseIgnore(base string, raw []byte) ignoreFile {
 			expr = "^" + expr + "$"
 		} else {
 			expr = "(?:^|/)" + expr + "$"
+		}
+		if foldCase {
+			expr = "(?i)" + expr
 		}
 		re, err := regexp.Compile(expr)
 		if err != nil {
@@ -140,31 +144,46 @@ func (f ignoreFile) match(abs string, isDir bool) (matched, excluded bool) {
 // Rules is the ignore rules that apply in a folder: those of the repository it is in (or is), with each
 // .gitignore under the folder read as the walk enters its directory.
 type Rules struct {
-	outer  []ignoreFile          // the global excludes file, info/exclude, .gitignore files above the folder
-	perDir map[string]ignoreFile // a directory under the folder -> its .gitignore
-	root   string
+	outer    []ignoreFile          // the global excludes file, info/exclude, .gitignore files above the folder
+	perDir   map[string]ignoreFile // a directory under the folder -> its .gitignore
+	root     string
+	foldCase bool // core.ignorecase
+	// the files the repository's index tracks and the directories holding them, relative to its top (nil when
+	// there is no index to read), and the excluded directories the walk entered for the tracked files in them
+	top     string
+	tracked map[string]bool
+	entered map[string]bool
 }
 
 // New reads the rules that apply in root before any of its own .gitignore files: the global excludes
 // file (core.excludesFile, else git's default), and, when root is in a repository, that repository's
-// info/exclude and the .gitignore files between its top and root.
+// info/exclude and the .gitignore files between its top and root, and its index: a file it tracks is never ignored.
 func New(root string) *Rules {
-	g := &Rules{perDir: map[string]ignoreFile{}, root: filepath.ToSlash(root)}
-	top, gitDir := repositoryOf(root)
+	g := &Rules{perDir: map[string]ignoreFile{}, root: filepath.ToSlash(root), entered: map[string]bool{}}
+	top, gitDir, commonDir := repositoryOf(root)
+	if top != "" {
+		config, _ := fsread.ReadFile(filepath.Join(commonDir, "config"), fsread.MaxConfigFile)
+		g.foldCase = gitConfigTrue(config, "core", "ignorecase")
+		hashLen := 20
+		if gitConfigSHA256.Match(gitConfigSection(config, "extensions")) {
+			hashLen = 32
+		}
+		g.top, g.tracked = filepath.ToSlash(top), readIndex(filepath.Join(gitDir, "index"), hashLen)
+	}
 	if global := globalExcludesFile(); global != "" {
 		if raw, err := fsread.ReadFile(global, fsread.MaxConfigFile); err == nil {
 			base := root
 			if top != "" {
 				base = top
 			}
-			g.outer = append(g.outer, parseIgnore(base, raw))
+			g.outer = append(g.outer, parseIgnore(base, raw, g.foldCase))
 		}
 	}
 	if top == "" {
 		return g
 	}
-	if raw, err := fsread.ReadFile(filepath.Join(gitDir, "info", "exclude"), fsread.MaxConfigFile); err == nil {
-		g.outer = append(g.outer, parseIgnore(top, raw))
+	if raw, err := fsread.ReadFile(filepath.Join(commonDir, "info", "exclude"), fsread.MaxConfigFile); err == nil {
+		g.outer = append(g.outer, parseIgnore(top, raw, g.foldCase))
 	}
 	var above []string // the directories from the repository's top down to root's parent
 	for dir := filepath.Dir(root); dir != top && strings.HasPrefix(dir, top); dir = filepath.Dir(dir) {
@@ -175,7 +194,7 @@ func New(root string) *Rules {
 	}
 	for _, dir := range above {
 		if raw, err := fsread.ReadFile(filepath.Join(dir, ".gitignore"), fsread.MaxConfigFile); err == nil {
-			g.outer = append(g.outer, parseIgnore(dir, raw))
+			g.outer = append(g.outer, parseIgnore(dir, raw, g.foldCase))
 		}
 	}
 	return g
@@ -184,15 +203,35 @@ func New(root string) *Rules {
 // Load reads a directory's .gitignore, if it has one, as the walk enters it.
 func (g *Rules) Load(dir string) {
 	if raw, err := fsread.ReadFile(filepath.Join(dir, ".gitignore"), fsread.MaxConfigFile); err == nil {
-		g.perDir[filepath.ToSlash(dir)] = parseIgnore(dir, raw)
+		g.perDir[filepath.ToSlash(dir)] = parseIgnore(dir, raw, g.foldCase)
 	}
 }
 
 // Ignored is whether the rules exclude a path under the folder: the last pattern to match it wins, a deeper
-// .gitignore's over a shallower one's. A path inside an excluded directory is never reached: the walk skips the
+// .gitignore's over a shallower one's. A file the index tracks is never excluded, nor a directory holding one; the
+// walk enters such a directory, and what in it is not tracked stays excluded, as nothing inside an excluded
+// directory can be re-included. Any other path inside an excluded directory is never reached: the walk skips the
 // directory, as git does.
 func (g *Rules) Ignored(abs string, isDir bool) bool {
 	p := filepath.ToSlash(abs)
+	excluded := g.entered[path.Dir(p)] || g.excluded(p, isDir)
+	if excluded && g.isTracked(p) {
+		if isDir {
+			g.entered[p] = true
+		}
+		return false
+	}
+	return excluded
+}
+
+// isTracked is whether the index tracks a file, or a file below a directory.
+func (g *Rules) isTracked(p string) bool {
+	rel, ok := strings.CutPrefix(p, g.top+"/")
+	return ok && g.tracked[rel]
+}
+
+// excluded is whether the ignore rules alone exclude a path.
+func (g *Rules) excluded(p string, isDir bool) bool {
 	excluded := false
 	check := func(f ignoreFile) {
 		if m, e := f.match(p, isDir); m {
@@ -217,32 +256,34 @@ func (g *Rules) Ignored(abs string, isDir bool) bool {
 	return excluded
 }
 
-// repositoryOf finds the repository a directory is in: its top directory and its git directory (for a worktree,
-// the common one, where info/exclude lives). Both are empty outside a repository.
-func repositoryOf(dir string) (top, gitDir string) {
+// repositoryOf finds the repository a directory is in: its top directory, its git directory (for a worktree, its
+// own, where its index is) and the common one (where config and info/exclude live). All are empty outside a
+// repository.
+func repositoryOf(dir string) (top, gitDir, commonDir string) {
 	for d := dir; ; d = filepath.Dir(d) {
 		dotGit := filepath.Join(d, ".git")
 		if st, err := os.Stat(dotGit); err == nil {
 			if st.IsDir() {
-				return d, dotGit
+				return d, dotGit, dotGit
 			}
-			return d, worktreeCommonDir(d, dotGit)
+			gitDir, commonDir := worktreeDirs(d, dotGit)
+			return d, gitDir, commonDir
 		}
 		if parent := filepath.Dir(d); parent == d {
-			return "", ""
+			return "", "", ""
 		}
 	}
 }
 
-// worktreeCommonDir reads a worktree's .git file (gitdir: <path>) and that git directory's commondir.
-func worktreeCommonDir(top, dotGit string) string {
+// worktreeDirs reads a worktree's .git file (gitdir: <path>) and that git directory's commondir.
+func worktreeDirs(top, dotGit string) (gitDir, commonDir string) {
 	raw, err := fsread.ReadFile(dotGit, fsread.MaxConfigFile)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
 	if !ok {
-		return ""
+		return "", ""
 	}
 	gitDir = strings.TrimSpace(gitDir)
 	if !filepath.IsAbs(gitDir) {
@@ -253,9 +294,9 @@ func worktreeCommonDir(top, dotGit string) string {
 		if !filepath.IsAbs(common) {
 			common = filepath.Join(gitDir, common)
 		}
-		return common
+		return gitDir, common
 	}
-	return gitDir
+	return gitDir, gitDir
 }
 
 // gitConfigExcludes is core.excludesFile in a git config file.
@@ -277,7 +318,7 @@ func globalExcludesFile() string {
 		if err != nil {
 			continue
 		}
-		if core := coreSection(raw); core != nil {
+		if core := gitConfigSection(raw, "core"); core != nil {
 			if m := gitConfigExcludes.FindSubmatch(core); m != nil {
 				file := strings.Trim(string(m[1]), `"`)
 				if rest, ok := strings.CutPrefix(file, "~/"); ok {
@@ -290,14 +331,23 @@ func globalExcludesFile() string {
 	return filepath.Join(xdg, "git", "ignore")
 }
 
-// coreSection is the text of a git config file's [core] sections.
-func coreSection(raw []byte) []byte {
+var gitConfigSHA256 = regexp.MustCompile(`(?im)^\s*objectformat\s*=\s*"?sha256"?\s*$`)
+
+// gitConfigTrue is whether a git config file sets a boolean key in a section: key = true, yes, on or 1, or the key
+// alone.
+func gitConfigTrue(raw []byte, section, key string) bool {
+	re := regexp.MustCompile(`(?im)^\s*` + regexp.QuoteMeta(key) + `\s*(?:=\s*"?(?:true|yes|on|1)"?)?\s*(?:[#;].*)?$`)
+	return re.Match(gitConfigSection(raw, section))
+}
+
+// gitConfigSection is the text of a git config file's sections of one name ([core]).
+func gitConfigSection(raw []byte, section string) []byte {
 	var out []byte
 	in := false
 	for _, line := range bytes.Split(raw, []byte("\n")) {
 		t := bytes.TrimSpace(line)
 		if bytes.HasPrefix(t, []byte("[")) {
-			in = bytes.EqualFold(bytes.TrimSpace(bytes.Trim(t, "[]")), []byte("core"))
+			in = bytes.EqualFold(bytes.TrimSpace(bytes.Trim(t, "[]")), []byte(section))
 			continue
 		}
 		if in {

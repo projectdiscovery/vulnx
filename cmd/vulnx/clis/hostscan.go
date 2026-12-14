@@ -21,6 +21,9 @@ import (
 // hostOnlyFlags mean something only with --host: given without it they are an error, not ignored.
 var hostOnlyFlags = []string{"view", "graph", "root"}
 
+// offlineConflicts are the folder scan's flags that need SecurityContext: none works with --offline.
+var offlineConflicts = []string{"images", "report", "vex", "fail-on", "full"}
+
 // inventoryFlags mean something with --host or a folder.
 var inventoryFlags = []string{"sbom", "report", "fail-on"}
 
@@ -48,7 +51,31 @@ func checkHostFlags(flags *pflag.FlagSet, args []string) error {
 	if scanNoIgnore && !folder {
 		return errors.New("--no-ignore works only with a folder")
 	}
+	if (scanResolve || flags.Changed("resolve-timeout")) && !scanOffline {
+		return errors.New("--resolve works only with --offline: it runs the project's build tools, for a sandbox")
+	}
+	if scanResolve && scanResolveT <= 0 {
+		return errors.New("--resolve-timeout must be positive")
+	}
+	if scanOffline {
+		if !folder {
+			return errors.New("--offline works only with a folder")
+		}
+		// what needs SecurityContext: a check's result, an upload, an image pull
+		for _, name := range offlineConflicts {
+			if flags.Changed(name) {
+				return fmt.Errorf("--offline sends nothing: --%s needs SecurityContext", name)
+			}
+		}
+	}
+	graph, _ := flags.GetBool("graph")
+	root, _ := flags.GetString("root")
 	switch {
+	case scanHost && flags.Changed("root") && strings.TrimSpace(root) == "":
+		// an unset variable passed as --root "$DIR" would otherwise scan the machine running vulnx
+		return errors.New("--root needs a directory: it was given empty, and vulnx does not take that as this machine")
+	case scanHost && graph && (jsonOutput || outputFile != "" || scanVEX != ""):
+		return errors.New("--graph writes a page beside the terminal view: it does nothing with --json, -o or --vex")
 	case scanHost && (len(args) > 0 || scanList != "" || scanImage != ""):
 		return errors.New("--host scans this machine: it takes no file, package versions, --list or --image")
 	case scanHost && !slices.Contains(hostViews, scanView):
@@ -67,6 +94,9 @@ func runHostScan(ctx context.Context) (failed bool, err error) {
 		if root, err = filepath.Abs(scanRoot); err != nil {
 			return false, fmt.Errorf("--root: %w", err)
 		}
+	}
+	if err := checkHostOutputs(); err != nil { // before the scan: nothing is read or sent for output that cannot be written
+		return false, err
 	}
 	if scanReport { // before the scan: a report whose link could not expire is never uploaded
 		if err := vulnxClient.StackExpirySupported(ctx); errors.Is(err, vulnx.ErrExpiryUnsupported) {
@@ -92,6 +122,40 @@ func runHostScan(ctx context.Context) (failed bool, err error) {
 		return failed, writeHostJSON(inv, res, scanVEX)
 	}
 	return failed, printHostScan(ctx, inv, res, time.Since(start))
+}
+
+// checkHostOutputs refuses a named output file (-o, --sbom=path) that the scan could not write at its end: one that
+// is there already (neither is ever overwritten), or whose directory is missing or not writable.
+func checkHostOutputs() error {
+	var paths []string
+	if outputFile != "" {
+		paths = append(paths, outputFile)
+	}
+	if scanSBOM != "" && scanSBOM != "auto" {
+		paths = append(paths, scanSBOM)
+	}
+	seen := map[string]bool{}
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		if seen[abs] {
+			return fmt.Errorf("-o and --sbom name the same file: %s", abs)
+		}
+		seen[abs] = true
+		if _, err := os.Lstat(abs); err == nil {
+			return fmt.Errorf("output file already exists: %s", abs)
+		}
+		f, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*")
+		if err != nil {
+			return fmt.Errorf("cannot write %s: %w", abs, err)
+		}
+		if err := errors.Join(f.Close(), os.Remove(f.Name())); err != nil {
+			return fmt.Errorf("cannot write %s: %w", abs, err)
+		}
+	}
+	return nil
 }
 
 // checkHost reads the host and checks what it read: every component's verdict, editor extensions against the

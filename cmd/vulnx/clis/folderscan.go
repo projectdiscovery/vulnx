@@ -4,12 +4,15 @@ package clis
 // names and versions as --host does, and write what the flags ask for.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +36,9 @@ func folderArg(args []string) (string, bool) {
 // runFolderScan scans a folder and writes what the flags ask for. failed is whether a finding a program can
 // reach is at or above --fail-on's level.
 func runFolderScan(ctx context.Context, dir string, show int) (failed bool, err error) {
+	if scanOffline {
+		return false, runFolderOffline(ctx, dir)
+	}
 	if scanReport {
 		if err := vulnxClient.StackExpirySupported(ctx); errors.Is(err, vulnx.ErrExpiryUnsupported) {
 			return false, errors.New("--report: this SecurityContext API cannot expire a report's link yet, so nothing was scanned or uploaded")
@@ -58,7 +64,7 @@ func runFolderScan(ctx context.Context, dir string, show int) (failed bool, err 
 	failed = failsOn(scanFailOn, inv, res)
 	if scanVEX != "" || jsonOutput || outputFile != "" {
 		if scanSBOM != "" && scanSBOM != "auto" {
-			if _, err := writeHostSBOM(scanSBOM, inv); err != nil {
+			if _, _, err := folderSBOM(inv, dir); err != nil {
 				return failed, fmt.Errorf("failed to write the SBOM: %w", err)
 			}
 		}
@@ -75,7 +81,7 @@ func runFolderScan(ctx context.Context, dir string, show int) (failed bool, err 
 	out := &stdoutText{}
 	out.print(renderFolder(inv, res, scanSource{input: dir, start: start}, show, c))
 	if scanSBOM != "" || scanReport {
-		path, cleanup, err := folderSBOM(inv)
+		path, cleanup, err := folderSBOM(inv, dir)
 		if err != nil {
 			return failed, fmt.Errorf("failed to write the SBOM: %w", err)
 		}
@@ -90,6 +96,183 @@ func runFolderScan(ctx context.Context, dir string, show int) (failed bool, err 
 		}
 	}
 	return failed, out.err
+}
+
+// runFolderOffline reads a folder and writes its SBOM and what the flags ask for without any network request:
+// nothing is checked, sent or pulled, and the images it names stay names.
+func runFolderOffline(ctx context.Context, dir string) error {
+	start := time.Now()
+	hostProgress("Reading " + dir + " ...")
+	if scanResolve {
+		hostProgress("Reading " + dir + " and resolving its Maven and Gradle builds ...")
+	}
+	inv, err := scan.Folder(ctx, dir, scan.FolderOptions{NoIgnore: scanNoIgnore, Resolve: scanResolve, ResolveTimeout: scanResolveT})
+	hostProgress("")
+	if err != nil {
+		return fmt.Errorf("failed to read %s: %w", dir, err)
+	}
+	sbom := ""
+	if scanSBOM == sbomStdout { // the SBOM is the output: -o's file, if any, gets the inventory
+		raw, err := sbomBytes(inv, folderName(dir))
+		if err != nil {
+			return fmt.Errorf("failed to write the SBOM: %w", err)
+		}
+		if outputFile != "" {
+			if err := writeFolderJSON(inv); err != nil {
+				return err
+			}
+		}
+		out := &stdoutText{}
+		out.print(string(raw) + "\n")
+		return out.err
+	}
+	if scanSBOM != "" {
+		path, cleanup, err := folderSBOM(inv, dir)
+		if err != nil {
+			return fmt.Errorf("failed to write the SBOM: %w", err)
+		}
+		defer cleanup()
+		sbom = path
+	}
+	if jsonOutput || outputFile != "" {
+		if sbom != "" && scanSBOM == "auto" {
+			gologger.Info().Msgf("Wrote the SBOM to %s", sbom) // a bare --sbom names no path the caller knows
+		}
+		return writeFolderJSON(inv)
+	}
+	out := &stdoutText{}
+	out.print(renderFolderOffline(inv, scanSource{input: dir, start: start}, colorConfig()))
+	if sbom != "" {
+		out.print(hostLabel("SBOM") + sbom + "\n")
+	}
+	return out.err
+}
+
+// writeFolderJSON writes an offline folder scan's inventory as --json or -o asks.
+func writeFolderJSON(inv scan.Inventory) error {
+	data, err := folderJSON(inv, vulnx.StackResult{})
+	if err != nil {
+		return fmt.Errorf("failed to render output: %w", err)
+	}
+	return writeData(data)
+}
+
+// renderFolderOffline is an offline folder scan's text output: what each source read, what was not checked, the
+// graph's split and the native libraries and images found. Nothing was checked, so no finding is shown.
+func renderFolderOffline(inv scan.Inventory, from scanSource, c *renderer.ColorConfig) string {
+	var b strings.Builder
+	dim := func(t string) string { return c.Colorize(t, renderer.Gray) }
+	b.WriteString("\n  " + c.Colorize("Offline", renderer.Bold) + dim(": read here, nothing checked or sent") + "\n\n")
+	width := len("SOURCE")
+	for _, s := range inv.Sources {
+		width = max(width, len(termtext.Line(s.Name)))
+	}
+	// every source read is a row, one whose packages an earlier file already named too: PACKAGES is what it
+	// names, NEW what no earlier source did
+	named := sourcePackages(inv)
+	b.WriteString("  " + dim(fmt.Sprintf("%-*s  %8s  %8s  %11s", width, "SOURCE", "PACKAGES", "NEW", "NOT CHECKED")) + "\n")
+	for _, s := range inv.Sources {
+		fmt.Fprintf(&b, "  %-*s  %8s  %8s  %11s\n", width, termtext.Line(s.Name), formatNumber(max(named[s.Name], s.Sent)),
+			formatNumber(s.Sent), formatNumber(s.NotAssessed))
+	}
+	scopes := map[string]int{}
+	for _, e := range inv.Entries {
+		if d := inv.Deps[e]; d != nil {
+			scopes[d.Scope]++
+		} else {
+			scopes[scan.ScopeUnknown]++
+		}
+	}
+	b.WriteString("\n" + dim(hostLabel("Graph")+fmt.Sprintf("%s direct, %s transitive, %s unknown", formatNumber(scopes[scan.ScopeDirect]),
+		formatNumber(scopes[scan.ScopeTransitive]), formatNumber(scopes[scan.ScopeUnknown]))) + "\n")
+	if notChecked := distinctComponents(append(slices.Clone(inv.NotAssessed), inv.Kept...)); len(notChecked) > 0 {
+		reasons := map[string]int{}
+		for _, na := range notChecked {
+			reasons[cmp.Or(na.Reason, "no exact identifier")]++
+		}
+		var parts []string
+		for _, r := range sortedByCount(reasons) {
+			parts = append(parts, fmt.Sprintf("%d %s", reasons[r], termtext.Line(r)))
+		}
+		b.WriteString(dim(hostLabel("Not checked")+plural(len(notChecked), "component", "components")+" kept in the SBOM: "+strings.Join(parts, ", ")) + "\n")
+	}
+	for _, run := range inv.Resolved {
+		what := plural(run.Manifests, "manifest", "manifests") + " resolved"
+		if run.Err != "" {
+			what = "failed: " + run.Err
+		} else if run.Warning != "" {
+			what += " (" + run.Warning + ")"
+		}
+		b.WriteString(dim(hostLabel("Resolved")+run.Tool+" in "+termtext.Line(run.Path)+": "+termtext.Line(what)) + "\n")
+	}
+	if len(inv.Bundled) > 0 {
+		var parts []string
+		for _, l := range inv.Bundled {
+			parts = append(parts, termtext.Line(l.Name+"@"+cmp.Or(l.Version, "?")))
+		}
+		slices.Sort(parts)
+		b.WriteString(dim(hostLabel("Native")+plural(len(inv.Bundled), "bundled library", "bundled libraries")+": "+strings.Join(slices.Compact(parts), ", ")) + "\n")
+	}
+	if len(inv.Images) > 0 {
+		var refs []string
+		for _, im := range inv.Images {
+			refs = append(refs, termtext.Line(im.Ref))
+		}
+		b.WriteString(dim(hostLabel("Images")+plural(len(inv.Images), "image", "images")+" named, not scanned: "+strings.Join(refs, ", ")) + "\n")
+	}
+	for _, why := range inv.NotRead {
+		if why != scan.FolderNotRead {
+			b.WriteString(dim(hostLabel("Not read")+termtext.Line(why)) + "\n")
+		}
+	}
+	if sk := inv.Skipped; sk != nil {
+		b.WriteString(dim(hostLabel("Skipped")+fmt.Sprintf("%s, %s (--no-ignore includes them)", plural(sk.Repositories, "nested repository", "nested repositories"),
+			plural(sk.Ignored, "ignored path", "ignored paths"))) + "\n")
+	}
+	b.WriteString(dim(hostLabel("Scanned")+strings.Join([]string{termtext.Line(from.input), plural(len(inv.Entries), "package", "packages"),
+		time.Since(from.start).Round(time.Second).String()}, " · ")) + "\n")
+	return b.String()
+}
+
+// distinctComponents is each component not checked once, as the SBOM lists it (by Ref): a lockfile copied into
+// a worktree names the same dependency again.
+func distinctComponents(cs []scan.Component) []scan.Component {
+	seen := map[string]bool{}
+	var out []scan.Component
+	for _, c := range cs {
+		if ref := c.Ref(); !seen[ref] {
+			seen[ref] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// sourcePackages is, per source, the packages it names: a lockfile or SBOM is where its packages were found.
+// Another source (installed packages, programs) is found in its directories, so only what it counted is known.
+func sourcePackages(inv scan.Inventory) map[string]int {
+	out := map[string]int{}
+	for _, places := range inv.FoundIn {
+		for _, in := range places {
+			out[in]++
+		}
+	}
+	return out
+}
+
+// sortedByCount is a count map's keys, the largest count first, then by name.
+func sortedByCount(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		if d := m[b] - m[a]; d != 0 {
+			return d
+		}
+		return strings.Compare(a, b)
+	})
+	return keys
 }
 
 // checkInventory checks what a folder holds as --host checks a machine: a part at a time, with each Go advisory's
@@ -116,44 +299,80 @@ func checkInventory(ctx context.Context, inv scan.Inventory) (vulnx.StackResult,
 	return res, nil
 }
 
-// folderSBOM writes the folder's SBOM where --sbom names it (vulnx-folder-<date>.cdx.json for a bare --sbom), or,
-// for --report alone, to a temporary file that cleanup removes.
-func folderSBOM(inv scan.Inventory) (path string, cleanup func(), err error) {
+// sbomStdout is --sbom=-: an offline folder scan writes its SBOM to stdout instead of its text.
+const sbomStdout = "-"
+
+// folderName is a folder's name for its SBOM's metadata component: its base name ("." resolved).
+func folderName(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return filepath.Base(dir)
+}
+
+// folderSBOM writes the folder's SBOM where --sbom names it, or, for --report alone, to a temporary file that
+// cleanup removes. A bare --sbom writes vulnx-folder-<date>.cdx.json in the working directory when that is
+// outside the folder; inside it, the next scan would read the SBOM back as part of the folder, so it goes to a
+// new file in the temporary directory instead. Either way the path is printed.
+func folderSBOM(inv scan.Inventory, dir string) (path string, cleanup func(), err error) {
 	cleanup = func() {}
+	raw, err := sbomBytes(inv, folderName(dir))
+	if err != nil {
+		return "", cleanup, err
+	}
 	switch scanSBOM {
 	case "":
-		raw, err := inv.CycloneDX(time.Now())
+		path, err := writeTempSBOM(raw)
 		if err != nil {
 			return "", cleanup, err
-		}
-		f, err := os.CreateTemp("", "vulnx-folder-*.cdx.json")
-		if err != nil {
-			return "", cleanup, err
-		}
-		_, err = f.Write(raw)
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
 		}
 		cleanup = func() {
-			if err := os.Remove(f.Name()); err != nil {
-				gologger.Info().Msgf("could not remove the temporary SBOM %s: %v", f.Name(), err)
+			if err := os.Remove(path); err != nil {
+				gologger.Info().Msgf("could not remove the temporary SBOM %s: %v", path, err)
 			}
 		}
-		if err != nil {
-			cleanup()
-			return "", func() {}, err
-		}
-		return f.Name(), cleanup, nil
+		return path, cleanup, nil
 	case "auto":
-		raw, err := inv.CycloneDX(time.Now())
-		if err != nil {
-			return "", cleanup, err
+		if cwd, err := os.Getwd(); err == nil && !within(cwd, dir) {
+			path, err := writeDatedAs("vulnx-folder-", ".cdx.json", raw)
+			return path, cleanup, err
 		}
-		path, err := writeDatedAs("vulnx-folder-", ".cdx.json", raw)
+		path, err := writeTempSBOM(raw)
 		return path, cleanup, err
 	}
-	path, err = writeHostSBOM(scanSBOM, inv)
+	path, err = writeNamedSBOM(scanSBOM, raw)
 	return path, cleanup, err
+}
+
+// writeTempSBOM writes an SBOM to a new file in the temporary directory (readable by its owner only).
+func writeTempSBOM(raw []byte) (string, error) {
+	f, err := os.CreateTemp("", "vulnx-folder-"+time.Now().Format("2006-01-02")+"-*.cdx.json")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(raw)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", errors.Join(err, os.Remove(f.Name()))
+	}
+	return f.Name(), nil
+}
+
+// within is whether path is dir or below it, symlinks resolved (on macOS /tmp is /private/tmp).
+func within(path, dir string) bool {
+	real := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		return p
+	}
+	rel, err := filepath.Rel(real(dir), real(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // folderJSON is a folder scan as the stack result with what the folder holds beside it.
@@ -193,12 +412,12 @@ func renderFolder(inv scan.Inventory, res vulnx.StackResult, from scanSource, sh
 			deps.NotAssessed = append(deps.NotAssessed, na)
 		}
 	}
-	if len(deps.NotAssessed) > 0 {
-		b.WriteString(dim(hostLabel("Not checked")+plural(len(deps.NotAssessed), "git, local or unpinned dependency",
+	if n := len(distinctComponents(deps.NotAssessed)); n > 0 {
+		b.WriteString(dim(hostLabel("Not checked")+plural(n, "git, local or unpinned dependency",
 			"git, local or unpinned dependencies")+": "+notCheckedSources(deps)) + "\n")
 	}
 	for _, im := range images {
-		b.WriteString(dim(hostLabel("Not checked")+"image "+termtext.Clean(im.Name)+": "+termtext.Clean(im.Reason)) + "\n")
+		b.WriteString(dim(hostLabel("Not checked")+"image "+termtext.Line(im.Name)+": "+termtext.Line(im.Reason)) + "\n")
 	}
 	if !scanImages && len(inv.Images) > 0 {
 		b.WriteString(imagesLine(inv.Images, c))
@@ -211,7 +430,7 @@ func renderFolder(inv scan.Inventory, res vulnx.StackResult, from scanSource, sh
 	}
 	for _, why := range inv.NotRead {
 		if why != scan.FolderNotRead {
-			b.WriteString(dim(hostLabel("Not read")+termtext.Clean(why)) + "\n")
+			b.WriteString(dim(hostLabel("Not read")+termtext.Line(why)) + "\n")
 		}
 	}
 	if sk := inv.Skipped; sk != nil {
@@ -224,7 +443,7 @@ func renderFolder(inv scan.Inventory, res vulnx.StackResult, from scanSource, sh
 		}
 		b.WriteString(dim(hostLabel("Skipped")+strings.Join(parts, ", ")+" (--no-ignore includes them)") + "\n")
 	}
-	scanned := []string{termtext.Clean(from.input), plural(len(inv.Entries), "package", "packages")}
+	scanned := []string{termtext.Line(from.input), plural(len(inv.Entries), "package", "packages")}
 	if !from.start.IsZero() {
 		scanned = append(scanned, time.Since(from.start).Round(time.Second).String())
 	}

@@ -3,7 +3,6 @@ package scan
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -94,7 +93,7 @@ func (h *hostReader) aiTools() {
 
 	clis := 0
 	for _, dir := range h.glob(h.inHomes(".local/share/claude/versions")...) {
-		if v := newestVersion(dir); v != "" {
+		if v := newestVersion(h.fs, dir); v != "" {
 			clis++
 			label := h.label(dir)
 			h.fix(label, Fix{Kind: "binary", Command: "claude update"})
@@ -103,7 +102,7 @@ func (h *hostReader) aiTools() {
 	}
 	// an agent that keeps its own versions and has no product to check it against: read, and said so
 	for _, dir := range h.glob(h.inHomes(".local/share/cursor-agent/versions")...) {
-		if v := newestEntry(dir); v != "" {
+		if v := newestEntry(h.fs, dir); v != "" {
 			clis++
 			notAssessed = append(notAssessed, Component{Name: "cursor-agent", Version: v})
 		}
@@ -112,7 +111,7 @@ func (h *hostReader) aiTools() {
 	// sees it, so it is named here rather than left out
 	for _, cli := range standaloneCLIs {
 		for _, path := range h.glob(h.inHomes(cli.path)...) {
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			if info, err := h.fs.stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
 				clis++
 				notAssessed = append(notAssessed, Component{Name: cli.name, Reason: "a standalone binary that names no version (" + h.label(path) + ")"})
 			}
@@ -124,7 +123,7 @@ func (h *hostReader) aiTools() {
 	for _, dir := range h.glob(h.inHomes(".vscode/extensions", ".vscode-insiders/extensions", ".vscode-oss/extensions",
 		".cursor/extensions", ".windsurf/extensions")...) {
 		label := h.label(dir)
-		for _, e := range editorExtensions(dir) {
+		for _, e := range editorExtensions(h.fs, dir) {
 			product, known := aiExtensions[e.id]
 			if !known && !aiExtensionName.MatchString(e.display) {
 				continue
@@ -177,8 +176,8 @@ var versionName = regexp.MustCompile(`^\d+(\.\d+)+$`)
 
 // newestVersion is the highest dotted version among a directory's entries: a tool that updates itself keeps each
 // version it downloaded there and runs the newest.
-func newestVersion(dir string) string {
-	list, err := os.ReadDir(dir)
+func newestVersion(fs rootFS, dir string) string {
+	list, err := fs.readDir(dir)
 	if err != nil {
 		return ""
 	}
@@ -192,8 +191,8 @@ func newestVersion(dir string) string {
 }
 
 // newestEntry is the last of a directory's subdirectories by name: versions named by date sort in order.
-func newestEntry(dir string) string {
-	list, err := os.ReadDir(dir)
+func newestEntry(fs rootFS, dir string) string {
+	list, err := fs.readDir(dir)
 	if err != nil {
 		return ""
 	}
@@ -212,14 +211,14 @@ var aiExtensionName = regexp.MustCompile(`\b(AI|Copilot|ChatGPT|Claude|Codeium|C
 
 // editorExtensions reads the extensions installed in an editor's extensions directory, each from its own
 // package.json; a directory the editor has marked removed (.obsolete) is not installed.
-func editorExtensions(dir string) []editorExtension {
+func editorExtensions(fs rootFS, dir string) []editorExtension {
 	obsolete := map[string]bool{}
-	if raw, err := fsread.ReadFile(filepath.Join(dir, ".obsolete"), fsread.MaxConfigFile); err == nil {
+	if raw, err := fs.readFile(filepath.Join(dir, ".obsolete"), fsread.MaxConfigFile); err == nil {
 		if err := json.Unmarshal(raw, &obsolete); err != nil {
 			obsolete = map[string]bool{}
 		}
 	}
-	list, err := os.ReadDir(dir)
+	list, err := fs.readDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -229,7 +228,7 @@ func editorExtensions(dir string) []editorExtension {
 			continue
 		}
 		var pkg struct{ Publisher, Name, Version, DisplayName string }
-		raw, err := fsread.ReadFile(filepath.Join(dir, e.Name(), "package.json"), fsread.MaxConfigFile)
+		raw, err := fs.readFile(filepath.Join(dir, e.Name(), "package.json"), fsread.MaxConfigFile)
 		if err != nil || json.Unmarshal(raw, &pkg) != nil || pkg.Publisher == "" || pkg.Name == "" || pkg.Version == "" {
 			continue
 		}
@@ -255,43 +254,126 @@ type tomlServer struct {
 }
 
 var (
-	tomlTable  = regexp.MustCompile(`^\[mcp_servers\.("[^"]+"|[A-Za-z0-9_-]+)\]$`)
-	tomlString = regexp.MustCompile(`^(command|url)\s*=\s*"((?:[^"\\]|\\.)*)"`)
-	tomlArgs   = regexp.MustCompile(`^args\s*=\s*\[(.*)\]`)
-	tomlItem   = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+	tomlTable  = regexp.MustCompile(`^\[mcp_servers\.("[^"]+"|[A-Za-z0-9_-]+)\]`)
+	tomlMCPKey = regexp.MustCompile(`^(command|url|args)\s*=\s*(.*)$`)
 )
 
-// tomlMCPServers reads the [mcp_servers.<name>] tables of a configuration: the command, its arguments written on
-// one line, and whether the server has a url. Nothing else of the file is read (a sub-table such as its env is not).
+// tomlMCPServers reads the [mcp_servers.<name>] tables of a configuration: the command (a string or a list), its
+// arguments (a list, on one line or several), and the url of a server reached over the network. Strings are basic
+// ("...") or literal ('...'). Nothing else of the file is read (a sub-table such as its env is not). A server with
+// neither a command nor a url comes back with both empty.
 func tomlMCPServers(text string) []tomlServer {
 	var out []tomlServer
+	var cmds, args [][]string
 	cur := -1
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "[") {
+	lines := strings.Split(text, "\n")
+	for n := 0; n < len(lines); n++ {
+		line := strings.TrimSpace(lines[n])
+		if strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "[[") {
 			cur = -1
-			if m := tomlTable.FindStringSubmatch(line); m != nil {
+			if m := tomlTable.FindStringSubmatch(line); m != nil && tomlRestIsComment(line[len(m[0]):]) {
 				out = append(out, tomlServer{name: strings.Trim(m[1], `"`)})
+				cmds, args = append(cmds, nil), append(args, nil)
 				cur = len(out) - 1
 			}
 			continue
 		}
-		if cur < 0 {
+		if strings.HasPrefix(line, "[[") {
+			cur = -1
 			continue
 		}
-		if m := tomlString.FindStringSubmatch(line); m != nil {
-			if m[1] == "url" {
-				out[cur].url = m[2]
-			} else {
-				out[cur].command = append([]string{m[2]}, out[cur].command...)
+		m := tomlMCPKey.FindStringSubmatch(line)
+		if m == nil || cur < 0 {
+			continue
+		}
+		value := m[2]
+		strs, closed := tomlScan(value)
+		for !closed && n+1 < len(lines) { // a list continued on the next lines
+			n++
+			value += "\n" + lines[n]
+			strs, closed = tomlScan(value)
+		}
+		list := strings.HasPrefix(strings.TrimSpace(value), "[")
+		switch m[1] {
+		case "url":
+			if !list && len(strs) > 0 {
+				out[cur].url = strs[0]
 			}
-		} else if m := tomlArgs.FindStringSubmatch(line); m != nil {
-			for _, a := range tomlItem.FindAllStringSubmatch(m[1], -1) {
-				out[cur].command = append(out[cur].command, a[1])
+		case "command":
+			if list {
+				cmds[cur] = strs
+			} else if len(strs) > 0 {
+				cmds[cur] = strs[:1]
+			}
+		case "args":
+			if list {
+				args[cur] = strs
 			}
 		}
 	}
+	for i := range out {
+		if len(cmds[i]) > 0 && cmds[i][0] != "" {
+			out[i].command = append(append([]string{}, cmds[i]...), args[i]...)
+		}
+	}
 	return out
+}
+
+// tomlRestIsComment is whether what follows a table header is nothing or a comment.
+func tomlRestIsComment(rest string) bool {
+	rest = strings.TrimSpace(rest)
+	return rest == "" || strings.HasPrefix(rest, "#")
+}
+
+// tomlScan reads the strings of a TOML value (a string, or a list of them) and whether the value is complete: a list
+// not closed yet continues on the next line. A comment ends the value.
+func tomlScan(v string) (strs []string, closed bool) {
+	depth := 0
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '#':
+			if depth == 0 {
+				return strs, true
+			}
+			if nl := strings.IndexByte(v[i:], '\n'); nl >= 0 {
+				i += nl
+			} else {
+				return strs, false
+			}
+		case '[':
+			depth++
+		case ']':
+			if depth--; depth <= 0 {
+				return strs, true
+			}
+		case '"':
+			var b strings.Builder
+			for i++; i < len(v) && v[i] != '"'; i++ {
+				if v[i] == '\\' && i+1 < len(v) {
+					i++
+					switch v[i] {
+					case 'n':
+						b.WriteByte('\n')
+					case 't':
+						b.WriteByte('\t')
+					default:
+						b.WriteByte(v[i])
+					}
+					continue
+				}
+				b.WriteByte(v[i])
+			}
+			strs = append(strs, b.String())
+		case '\'':
+			end := strings.IndexByte(v[i+1:], '\'')
+			if end < 0 {
+				return append(strs, v[i+1:]), depth == 0
+			}
+			strs = append(strs, v[i+1:i+1+end])
+			i += end + 1
+		}
+	}
+	return strs, depth == 0
 }
 
 // runner is a command that fetches a package and runs it.
@@ -318,6 +400,9 @@ var runners = map[string]runner{
 // runnerPackage is the package a command line fetches and runs ("npx -y @scope/server@1.2.0 --flag" gives npm and
 // "@scope/server@1.2.0"), or "" when the command is not a package runner or names a path or URL.
 func runnerPackage(command []string) (eco, spec string) {
+	if len(command) == 0 {
+		return "", ""
+	}
 	r, ok := runners[filepath.Base(command[0])]
 	if !ok {
 		return "", ""
@@ -362,10 +447,17 @@ func runnerPackage(command []string) (eco, spec string) {
 		spec = first
 	}
 	local := strings.HasPrefix(spec, ".") || strings.Contains(spec, ":") || strings.Contains(strings.TrimPrefix(spec, "@"), "/") && !strings.HasPrefix(spec, "@")
-	if spec == "" || local {
+	if spec == "" || local || !packageNameSafe(spec) {
 		return "", ""
 	}
 	return r.eco, spec
+}
+
+// packageNameSafe is whether a package specifier names a package and nothing else: at most a scope and a name
+// (@scope/name), no .. and no backslash. Anything else would be a path once joined onto a directory.
+func packageNameSafe(spec string) bool {
+	return !strings.Contains(spec, "..") && !strings.Contains(spec, `\`) && strings.Count(spec, "/") <= 1 &&
+		(!strings.Contains(spec, "/") || strings.HasPrefix(spec, "@")) && !strings.Contains(spec, "//")
 }
 
 var pinned = regexp.MustCompile(`^\d+\.\d+[0-9A-Za-z.+-]*$`)
@@ -395,17 +487,24 @@ func splitSpec(eco, spec string) (name, version string) {
 // npxCached is the version of a package in the runner's cache of the home a configuration is under, when exactly
 // one is there: what the server last started as.
 func (h *hostReader) npxCached(from, name string) string {
+	if !packageNameSafe(name) || name == "" || strings.HasPrefix(name, "/") {
+		return ""
+	}
 	home := from
-	for home != h.root && home != "/" && home != "." {
-		if _, err := os.Stat(filepath.Join(home, ".npm", "_npx")); err == nil {
+	for home != h.root && home != h.fs.base && home != "/" && home != "." {
+		if _, err := h.fs.stat(filepath.Join(home, ".npm", "_npx")); err == nil {
 			break
 		}
 		home = filepath.Dir(home)
 	}
+	cache := filepath.Join(home, ".npm", "_npx")
 	versions := map[string]bool{}
-	for _, p := range globAll(filepath.Join(home, ".npm", "_npx", "*", "node_modules", filepath.FromSlash(name), "package.json")) {
+	for _, p := range h.fs.glob(filepath.Join(cache, "*", "node_modules", filepath.FromSlash(name), "package.json")) {
+		if !h.fs.under(cache, p) {
+			continue
+		}
 		var pkg struct{ Version string }
-		if raw, err := fsread.ReadFile(p, fsread.MaxConfigFile); err == nil && json.Unmarshal(raw, &pkg) == nil && pkg.Version != "" {
+		if raw, err := h.fs.readFile(p, fsread.MaxConfigFile); err == nil && json.Unmarshal(raw, &pkg) == nil && pkg.Version != "" {
 			versions[pkg.Version] = true
 		}
 	}

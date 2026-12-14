@@ -2,12 +2,13 @@ package scan
 
 // Lockfiles and manifests read here, for a folder scan: each names the package versions a project installs, as
 // purls. A dependency that is not a registry release (a git checkout, a local path, a link) has no version
-// SecurityContext can judge; it is returned as not checked, with why.
+// SecurityContext can judge; it is returned as not checked, with why. The project's own packages (workspace
+// members, linked packages) are kept for the SBOM only, and each parser records what its format says of the
+// dependency graph (depgraph.go).
 
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -17,29 +18,70 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
-// lockResult is what one lockfile names: purls to check and dependencies that cannot be.
+// lockResult is what one lockfile names: purls to check, dependencies that cannot be, the project's own packages
+// (in the SBOM only) and its dependency graph.
 type lockResult struct {
+	eco     string // the purl type of what it names, for the refs of what is not checked
 	entries []string
 	skipped []Component
+	kept    []Component // in the SBOM only: the project's own packages, and what a folder scan never listed
+	graph   *depGraph
+	// with --resolve: the build tool that gave this graph (maven, gradle), why resolving it failed, and what went
+	// wrong after it was resolved
+	resolvedBy, resolveErr, resolveWarn string
+	// what entries, skipped and kept hold, so adding one is not a search of the list; rebuilt when the list was
+	// changed without them (its length differs)
+	seen                  map[string]bool
+	seenSkipped, seenKept map[[2]string]bool
 }
 
-func (r *lockResult) add(purl string) {
-	if purl != "" && !slices.Contains(r.entries, purl) {
+// seenSet is a set of what list holds, by key: set as it is, or rebuilt when list was changed without it.
+func seenSet[T any, K comparable](set map[K]bool, list []T, key func(T) K) map[K]bool {
+	if set != nil && len(set) == len(list) {
+		return set
+	}
+	set = make(map[K]bool, len(list))
+	for _, v := range list {
+		set[key(v)] = true
+	}
+	return set
+}
+
+func componentKey(c Component) [2]string { return [2]string{c.Name, c.Version} }
+
+func (r *lockResult) add(purl string) string {
+	if purl == "" {
+		return purl
+	}
+	r.seen = seenSet(r.seen, r.entries, func(e string) string { return e })
+	if !r.seen[purl] {
+		r.seen[purl] = true
 		r.entries = append(r.entries, purl)
 	}
+	return purl
 }
 
-func (r *lockResult) skip(name, version, reason string) {
-	for _, c := range r.skipped {
-		if c.Name == name && c.Version == version {
-			return
-		}
+// skip lists a dependency as not checked; its ref is the graph's node for it.
+func (r *lockResult) skip(name, version, reason string) string {
+	r.seenSkipped = seenSet(r.seenSkipped, r.skipped, componentKey)
+	if key := [2]string{name, version}; !r.seenSkipped[key] {
+		r.seenSkipped[key] = true
+		r.skipped = append(r.skipped, Component{Name: name, Version: version, Reason: reason})
 	}
-	r.skipped = append(r.skipped, Component{Name: name, Version: version, Reason: reason})
+	return componentRef(r.eco, name, version)
+}
+
+// keep keeps a dependency for the SBOM only, not checked: one of the project's own packages (a workspace member,
+// a link to a local package, a path dependency), or one a folder scan has never listed as not checked.
+func (r *lockResult) keep(name, version, reason string) string {
+	r.seenKept = seenSet(r.seenKept, r.kept, componentKey)
+	if key := [2]string{name, version}; !r.seenKept[key] {
+		r.seenKept[key] = true
+		r.kept = append(r.kept, Component{Name: name, Version: version, Reason: reason})
+	}
+	return componentRef(r.eco, name, version)
 }
 
 // sortedKeys is a map's keys in order, so a lockfile reads the same way every time.
@@ -68,266 +110,33 @@ var lockParsers = map[string]lockParser{
 	"Cargo.lock":          parseCargoLock,
 	"Gemfile.lock":        parseGemfileLock,
 	"composer.lock":       parseComposerLock,
+	"packages.lock.json":  parseNuGetLock,
+	"gradle.lockfile":     parseGradleLock,
+	"pylock.toml":         parsePylock,
+	"mix.lock":            parseMixLock,
 }
 
-// lockParserFor is the parser for a file name: a lockfile's, or requirements*.txt's.
+// lockParserFor is the parser for a file name: a lockfile's, *requirements*.txt's, pylock.<name>.toml's, or a Gradle
+// lockfile's (buildscript-gradle.lockfile). A folder walk asks lockParserForPath, which knows where the file lies.
 func lockParserFor(name string) lockParser {
 	if p := lockParsers[name]; p != nil {
 		return p
 	}
-	if strings.HasPrefix(name, "requirements") && strings.HasSuffix(name, ".txt") {
+	if requirementsName(name) {
 		return parseRequirements
+	}
+	if pylockName(name) {
+		return parsePylock
+	}
+	if strings.HasSuffix(name, "-gradle.lockfile") {
+		return parseGradleLock
 	}
 	return nil
 }
 
-// npmVersionSource is why an npm dependency's version is not a registry release ("" when it is one).
-func npmVersionSource(spec string) string {
-	switch {
-	case strings.HasPrefix(spec, "file:"), strings.HasPrefix(spec, "link:"), strings.HasPrefix(spec, "portal:"),
-		strings.HasPrefix(spec, "workspace:"):
-		return "a local path"
-	case strings.HasPrefix(spec, "git"), strings.HasPrefix(spec, "github:"), strings.HasPrefix(spec, "gitlab:"),
-		strings.HasPrefix(spec, "bitbucket:"), strings.Contains(spec, "codeload.github.com"), strings.Contains(spec, ".git#"):
-		return "a git dependency"
-	case strings.HasPrefix(spec, "http:"), strings.HasPrefix(spec, "https:"):
-		return "a tarball URL"
-	}
-	return ""
-}
-
-// parseNPMLock reads package-lock.json and npm-shrinkwrap.json: lockfile v2 and v3 list every installed package
-// under "packages", by its node_modules path; v1 nests "dependencies". Workspace members and linked packages are
-// local code and are left out.
-func parseNPMLock(raw []byte) (lockResult, error) {
-	var lock struct {
-		Packages map[string]struct {
-			Name     string `json:"name"`
-			Version  string `json:"version"`
-			Resolved string `json:"resolved"`
-			Link     bool   `json:"link"`
-		} `json:"packages"`
-		Dependencies map[string]npmV1Dep `json:"dependencies"`
-	}
-	if err := json.Unmarshal(raw, &lock); err != nil {
-		return lockResult{}, err
-	}
-	var r lockResult
-	if len(lock.Packages) > 0 {
-		for _, key := range sortedKeys(lock.Packages) {
-			p := lock.Packages[key]
-			i := strings.LastIndex(key, "node_modules/")
-			if i < 0 || p.Link {
-				continue // the root project, a workspace member, or a link to one
-			}
-			name := key[i+len("node_modules/"):]
-			if p.Name != "" {
-				name = p.Name // an alias installs another package under its own name
-			}
-			// a registry tarball is a release; a git checkout or a local path is not
-			if why := npmVersionSource(p.Resolved); why == "a git dependency" || why == "a local path" {
-				r.skip(name, p.Version, why)
-				continue
-			}
-			if why := npmVersionSource(p.Version); why != "" {
-				r.skip(name, p.Version, why)
-				continue
-			}
-			if p.Version != "" {
-				r.add(npmPurl(name, p.Version))
-			}
-		}
-		return r, nil
-	}
-	var walk func(deps map[string]npmV1Dep, depth int)
-	walk = func(deps map[string]npmV1Dep, depth int) {
-		if depth > 64 {
-			return
-		}
-		for _, name := range sortedKeys(deps) {
-			d := deps[name]
-			version := d.Version
-			if real, ok := strings.CutPrefix(version, "npm:"); ok { // an alias: npm:real@1.2.3
-				if at := strings.LastIndex(real, "@"); at > 0 {
-					name, version = real[:at], real[at+1:]
-				}
-			}
-			if why := npmVersionSource(version); why != "" {
-				r.skip(name, version, why)
-			} else if version != "" {
-				r.add(npmPurl(name, version))
-			}
-			walk(d.Dependencies, depth+1)
-		}
-	}
-	walk(lock.Dependencies, 0)
-	return r, nil
-}
-
-type npmV1Dep struct {
-	Version      string              `json:"version"`
-	Dependencies map[string]npmV1Dep `json:"dependencies"`
-}
-
-// splitDescriptor splits a name@range descriptor at the @ after the name (a scope's leading @ is the name's).
-func splitDescriptor(d string) (name, rest string) {
-	if i := strings.Index(d[min(1, len(d)):], "@"); i >= 0 {
-		return d[:i+1], d[i+2:]
-	}
-	return d, ""
-}
-
-// parseYarnLock reads yarn.lock: the classic format (a block per resolved version, "version" under its
-// descriptors) or the YAML of yarn 2 and later, whose "resolution" names what was installed (a patched package
-// as the package it patches).
-func parseYarnLock(raw []byte) (lockResult, error) {
-	if bytes.Contains(raw, []byte("\n__metadata:")) || bytes.HasPrefix(raw, []byte("__metadata:")) {
-		return parseYarnBerry(raw)
-	}
-	var r lockResult
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	var name, spec, version, resolved string
-	flush := func() {
-		if name == "" {
-			return
-		}
-		switch {
-		case npmVersionSource(spec) != "":
-			r.skip(name, version, npmVersionSource(spec))
-		case npmVersionSource(resolved) == "a git dependency" || npmVersionSource(resolved) == "a local path":
-			r.skip(name, version, npmVersionSource(resolved))
-		case version != "":
-			r.add(npmPurl(name, version))
-		}
-		name, spec, version, resolved = "", "", "", ""
-	}
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if !strings.HasPrefix(line, " ") {
-			flush()
-			first, _, _ := strings.Cut(strings.TrimSuffix(line, ":"), ",")
-			name, spec = splitDescriptor(strings.Trim(strings.TrimSpace(first), `"`))
-			if real, ok := strings.CutPrefix(spec, "npm:"); ok { // an alias: alias@npm:real@^1
-				name, spec = splitDescriptor(real)
-			}
-			continue
-		}
-		field := strings.TrimSpace(line)
-		if v, ok := strings.CutPrefix(field, "version "); ok && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") {
-			version = strings.Trim(v, `"`)
-		} else if v, ok := strings.CutPrefix(field, "resolved "); ok {
-			resolved = strings.Trim(v, `"`)
-		}
-	}
-	flush()
-	return r, sc.Err()
-}
-
-func parseYarnBerry(raw []byte) (lockResult, error) {
-	var lock map[string]struct {
-		Version    string `yaml:"version"`
-		Resolution string `yaml:"resolution"`
-	}
-	if err := yaml.Unmarshal(raw, &lock); err != nil {
-		return lockResult{}, err
-	}
-	var r lockResult
-	for _, key := range sortedKeys(lock) {
-		if key == "__metadata" {
-			continue
-		}
-		e := lock[key]
-		name, how := splitDescriptor(e.Resolution)
-		if inner, ok := strings.CutPrefix(how, "patch:"); ok { // patch:name@npm%3A1.2.3#...: the package patched
-			inner, _, _ = strings.Cut(inner, "#")
-			if dec, err := url.PathUnescape(inner); err == nil {
-				inner = dec
-			}
-			name, how = splitDescriptor(inner)
-		}
-		switch {
-		case strings.HasPrefix(how, "workspace:"):
-			continue // a member of this project
-		case strings.HasPrefix(how, "npm:"):
-			r.add(npmPurl(name, strings.TrimPrefix(how, "npm:")))
-		case npmVersionSource(how) != "":
-			r.skip(name, e.Version, npmVersionSource(how))
-		default:
-			r.skip(name, e.Version, "not from the npm registry")
-		}
-	}
-	return r, nil
-}
-
-// pnpmPeers is a dependency path's peer suffix: (react@18.2.0) from lockfile v6 on, _react@18.2.0 before.
-var pnpmPeers = regexp.MustCompile(`\(.*$`)
-
-// parsePNPMLock reads pnpm-lock.yaml: each "packages" key is a package at a version, /name/1.2.3 before lockfile
-// v6, /name@1.2.3 in v6 and name@1.2.3 from v9, any with a peer suffix.
-func parsePNPMLock(raw []byte) (lockResult, error) {
-	var lock struct {
-		LockfileVersion any `yaml:"lockfileVersion"`
-		Packages        map[string]struct {
-			Name       string `yaml:"name"`
-			Version    string `yaml:"version"`
-			Resolution struct {
-				Tarball string `yaml:"tarball"`
-				Type    string `yaml:"type"`
-				Repo    string `yaml:"repo"`
-			} `yaml:"resolution"`
-		} `yaml:"packages"`
-	}
-	if err := yaml.Unmarshal(raw, &lock); err != nil {
-		return lockResult{}, err
-	}
-	major := 0
-	if f, err := strconv.ParseFloat(fmt.Sprint(lock.LockfileVersion), 64); err == nil {
-		major = int(f)
-	}
-	var r lockResult
-	for _, key := range sortedKeys(lock.Packages) {
-		p := lock.Packages[key]
-		k := strings.TrimPrefix(pnpmPeers.ReplaceAllString(key, ""), "/")
-		var name, version string
-		if major > 0 && major < 6 {
-			i := strings.LastIndex(k, "/")
-			if i < 0 {
-				continue
-			}
-			name, version = k[:i], k[i+1:]
-			version, _, _ = strings.Cut(version, "_")
-		} else {
-			name, version = splitDescriptor(k)
-		}
-		if p.Name != "" {
-			name = p.Name
-		}
-		if p.Version != "" && npmVersionSource(version) != "" {
-			version = p.Version
-		}
-		switch {
-		case p.Resolution.Type == "git" || p.Resolution.Repo != "":
-			r.skip(name, version, "a git dependency")
-		case p.Resolution.Type == "directory" || npmVersionSource(version) == "a local path":
-			r.skip(name, version, "a local path")
-		case p.Resolution.Tarball != "" && !strings.Contains(p.Resolution.Tarball, "/-/"):
-			r.skip(name, version, "a tarball URL")
-		case npmVersionSource(version) != "" || strings.Contains(name, ".com/"):
-			r.skip(name, version, "a git dependency")
-		case name != "" && version != "":
-			r.add(npmPurl(name, version))
-		}
-	}
-	return r, nil
-}
-
 func pypiPurl(name, version string) string {
 	name = pypiNameSep.ReplaceAllString(strings.ToLower(name), "-")
-	return fmt.Sprintf("pkg:pypi/%s@%s", name, url.PathEscape(version))
+	return fmt.Sprintf("pkg:pypi/%s@%s", name, purlVersion(version))
 }
 
 // pinnedRequirement is name[extras]==version, the only form a requirements file pins a version with.
@@ -335,61 +144,285 @@ var pinnedRequirement = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\
 
 var requirementName = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)`)
 
-// parseRequirements reads a pip requirements file: name==version lines are checked; a range, a bare name, a URL
-// or an editable install pins no release and is listed as not checked. Options and -r includes are skipped (an
-// included file is read where it lies).
-func parseRequirements(raw []byte) (lockResult, error) {
-	var r lockResult
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if i := strings.Index(line, " #"); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasSuffix(line, `\`) && !strings.Contains(line, "=") {
-			continue
-		}
-		line = strings.TrimSpace(strings.TrimSuffix(line, `\`))
-		if rest, ok := strings.CutPrefix(line, "-e "); ok {
-			r.skip(strings.TrimSpace(rest), "", "an editable install")
-			continue
-		}
-		if strings.HasPrefix(line, "-") {
-			continue
-		}
-		req, _, _ := strings.Cut(line, ";") // an environment marker
-		req = strings.TrimSpace(strings.Split(req, " --hash")[0])
-		if m := pinnedRequirement.FindStringSubmatch(req); m != nil && !strings.Contains(m[2], "*") {
-			r.add(pypiPurl(m[1], m[2]))
-			continue
-		}
-		name := req
-		if m := requirementName.FindString(req); m != "" {
-			name = m
-		}
-		reason := "no version pinned"
-		if strings.Contains(req, "://") || strings.Contains(req, " @ ") {
-			reason = "a URL or local path"
-		}
-		r.skip(name, "", reason)
+// viaProject is whether a pip-compile "# via" source is the project rather than a package: an -r or -c file
+// ("-r requirements.in (line 3)"), a requirements file, or the project's own metadata, alone or after the
+// project's name ("myapp (pyproject.toml)", "myapp (setup.py)").
+func viaProject(by string) bool {
+	if strings.HasPrefix(by, "-r ") || strings.HasPrefix(by, "-c ") {
+		return true
 	}
-	return r, sc.Err()
+	if open := strings.LastIndex(by, " ("); open >= 0 && strings.HasSuffix(by, ")") {
+		by = by[open+2 : len(by)-1]
+	}
+	base := path.Base(strings.ReplaceAll(by, "\\", "/"))
+	return strings.HasSuffix(base, ".in") || strings.HasSuffix(base, ".txt") || strings.HasSuffix(base, ".toml") ||
+		strings.HasSuffix(base, ".cfg") || base == "setup.py"
 }
 
-// parsePipfileLock reads Pipfile.lock's default and develop packages: ==version, or a git or path source.
+// editableTarget is what an editable requirement installs: "-e x", "-ex", "--editable x" or "--editable=x".
+func editableTarget(line string) (string, bool) {
+	for _, opt := range []string{"--editable=", "--editable ", "-e"} {
+		if rest, ok := strings.CutPrefix(line, opt); ok {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				return rest, true
+			}
+		}
+	}
+	return "", false
+}
+
+var (
+	eggFragment = regexp.MustCompile(`[#&]egg=([A-Za-z0-9][A-Za-z0-9._-]*)`)
+	// a distribution file's name: name-version.tar.gz, .zip, or a wheel's name-version-tags.whl
+	distFile = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._]*?)-[0-9][^/]*\.(?:tar\.gz|tgz|tar\.bz2|zip|whl)$`)
+)
+
+// referenceName reads a requirement that names a URL or a path instead of a release (https://.../pkg-1.0.tar.gz,
+// git+https://...#egg=pkg, ./libs/pkg, file:///...): the project's name from its egg fragment, its distribution
+// file's name or its last path element. ok is false for a requirement that is not such a reference, including
+// "name @ url" (requirementName reads that one's name).
+func referenceName(req string) (name string, ok bool) {
+	isURL := strings.Contains(req, "://") && !strings.Contains(req, " @ ") && !strings.Contains(req, "@ ")
+	isPath := strings.HasPrefix(req, ".") || strings.HasPrefix(req, "/") || strings.HasPrefix(req, "~") ||
+		strings.HasPrefix(req, "file:") || strings.Contains(req, "/") && !strings.Contains(req, "@")
+	if !isURL && !isPath {
+		return "", false
+	}
+	if m := eggFragment.FindStringSubmatch(req); m != nil {
+		return m[1], true
+	}
+	ref := req
+	if i := strings.IndexAny(ref, "#?"); i >= 0 {
+		ref = ref[:i]
+	}
+	if i := strings.LastIndex(ref, "@"); i >= 0 && !strings.Contains(ref[i:], "/") { // a VCS URL's @revision
+		ref = ref[:i]
+	}
+	base := path.Base(strings.TrimRight(strings.ReplaceAll(ref, "\\", "/"), "/"))
+	base = strings.TrimSuffix(base, ".git")
+	if m := distFile.FindStringSubmatch(base); m != nil {
+		return m[1], true
+	}
+	if base == "." || base == "/" || base == "" {
+		return req, true
+	}
+	return base, true
+}
+
+// parseRequirements reads a pip requirements file: name==version lines are checked; a range, a bare name, a URL
+// or an editable install pins no release and is listed as not checked. Options and the files -r and -c name are
+// passed over here (requirementsAt follows them). A file pip-compile wrote records, in "# via" comments, what asked
+// for each line: an -r or -c file (the project) or the packages that depend on it; a file without them records no
+// graph.
+func parseRequirements(raw []byte) (lockResult, error) {
+	f, err := readRequirements(raw, requirementsContext{})
+	return f.r, err
+}
+
+// requirementsContext is what reading one requirements file needs from the files around it: the versions its
+// constraints files pin (by normalized name), and the name of a local project an editable or path line installs.
+type requirementsContext struct {
+	constraints map[string]string
+	localName   func(target string) string
+}
+
+// requirementsFile is one requirements file's reading: its packages, the files it includes (-r) and whose versions
+// constrain it (-c), and the versions it pins, by normalized name (for a file read as constraints).
+type requirementsFile struct {
+	r        lockResult
+	includes []requirementsInclude
+	pins     map[string]string
+}
+
+type requirementsInclude struct {
+	target     string
+	constraint bool
+}
+
+// requirementsComment is an inline comment: a # at the start of the line or after white space (pip's rule).
+var requirementsComment = regexp.MustCompile(`(^|\s)#.*$`)
+
+// requirementsLines is a requirements file's logical lines, as pip joins them: a line ending in a backslash goes
+// on with the next, until a line that does not end in one or is a comment.
+func requirementsLines(raw []byte, line func(string)) error {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	var joined strings.Builder
+	cont := false
+	for sc.Scan() {
+		text := strings.TrimRight(sc.Text(), "\r")
+		comment := strings.HasPrefix(strings.TrimLeft(text, " \t"), "#")
+		if !strings.HasSuffix(text, `\`) || comment {
+			if !cont {
+				line(text)
+				continue
+			}
+			if comment {
+				text = " " + text
+			}
+			joined.WriteString(text)
+			line(joined.String())
+			joined.Reset()
+			cont = false
+			continue
+		}
+		joined.WriteString(strings.Trim(text, `\`))
+		cont = true
+	}
+	if cont {
+		line(joined.String())
+	}
+	return sc.Err()
+}
+
+// requirementsOption is the file an -r or -c line names: -r file, -rfile, --requirement file, --requirement=file.
+func requirementsOption(line string) (requirementsInclude, bool) {
+	for _, o := range []struct {
+		prefix     string
+		constraint bool
+	}{{"--requirement", false}, {"--constraint", true}, {"-r", false}, {"-c", true}} {
+		rest, ok := strings.CutPrefix(line, o.prefix)
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(o.prefix, "--") {
+			if rest == "" || rest[0] != '=' && rest[0] != ' ' && rest[0] != '\t' {
+				return requirementsInclude{}, false
+			}
+			rest = rest[1:]
+		}
+		if rest = strings.TrimSpace(rest); rest != "" {
+			return requirementsInclude{rest, o.constraint}, true
+		}
+	}
+	return requirementsInclude{}, false
+}
+
+// readRequirements reads one requirements file (parseRequirements); an unpinned line takes the version a
+// constraints file pins for it, as pip installs it.
+func readRequirements(raw []byte, ctx requirementsContext) (requirementsFile, error) {
+	f := requirementsFile{r: lockResult{eco: "pypi"}, pins: map[string]string{}}
+	r := &f.r
+	byName := map[string]string{}
+	var via [][2]string // name asked for, by: a package name or "" for the project
+	cur, inVia, annotated := "", false, false
+	addVia := func(by string) {
+		by = strings.TrimSpace(by)
+		if cur == "" || by == "" {
+			return
+		}
+		annotated = true
+		if viaProject(by) {
+			via = append(via, [2]string{cur, ""})
+		} else if m := requirementName.FindString(by); m != "" {
+			via = append(via, [2]string{cur, pypiName(m)})
+		}
+	}
+	local := func(target, name string) string {
+		if ctx.localName != nil && (name == target || name == "." || name == "..") {
+			if n := ctx.localName(target); n != "" {
+				return n
+			}
+		}
+		return name
+	}
+	err := requirementsLines(raw, func(text string) {
+		full := strings.TrimSpace(text)
+		if comment, ok := strings.CutPrefix(full, "#"); ok {
+			comment = strings.TrimSpace(comment)
+			if rest, ok := strings.CutPrefix(comment, "via"); ok && (rest == "" || rest[0] == ' ') {
+				inVia = strings.TrimSpace(rest) == ""
+				for _, by := range strings.Split(rest, ",") {
+					addVia(by)
+				}
+			} else if inVia {
+				addVia(comment)
+			}
+			return
+		}
+		inVia = false
+		line := strings.TrimSpace(requirementsComment.ReplaceAllString(full, ""))
+		if line == "" {
+			return
+		}
+		if target, ok := editableTarget(line); ok {
+			name, _ := referenceName(target)
+			name = local(target, name)
+			cur = r.skip(name, "", "an editable install")
+			byName[pypiName(name)] = cur
+			return
+		}
+		if strings.HasPrefix(line, "-") {
+			if inc, ok := requirementsOption(line); ok {
+				f.includes = append(f.includes, inc)
+			}
+			return
+		}
+		req, _, _ := strings.Cut(line, ";") // an environment marker
+		req = strings.TrimSpace(strings.Split(strings.Join(strings.Fields(req), " "), " --hash")[0])
+		if name, ok := referenceName(req); ok { // a URL or path line: pip installs what it names, no release
+			name = local(req, name)
+			cur = r.skip(name, "", "a URL or local path")
+			byName[pypiName(name)] = cur
+		} else if m := pinnedRequirement.FindStringSubmatch(req); m != nil && !strings.Contains(m[2], "*") {
+			cur = r.add(pypiPurl(m[1], m[2]))
+			byName[pypiName(m[1])] = cur
+			f.pins[pypiName(m[1])] = m[2]
+		} else {
+			name := req
+			if m := requirementName.FindString(req); m != "" {
+				name = m
+			}
+			reason := "no version pinned"
+			if strings.Contains(req, "://") || strings.Contains(req, " @ ") {
+				reason = "a URL or local path"
+			}
+			if v, ok := ctx.constraints[pypiName(name)]; ok && reason == "no version pinned" {
+				cur = r.add(pypiPurl(name, v))
+			} else {
+				cur = r.skip(name, "", reason)
+			}
+			byName[pypiName(name)] = cur
+		}
+		if i := strings.Index(full, " # via "); i >= 0 { // an older pip-compile: name==1.0  # via a, b
+			for _, by := range strings.Split(full[i+len(" # via "):], ",") {
+				addVia(by)
+			}
+		}
+	})
+	if !annotated {
+		r.graph = newGraph(false, false, requirementsNoGraph)
+		return f, err
+	}
+	r.graph = newGraph(true, true, "")
+	for _, v := range via {
+		if v[1] == "" {
+			r.graph.setDirect(v[0])
+		} else {
+			r.graph.edge(byName[v[1]], v[0])
+		}
+	}
+	return f, err
+}
+
+// requirementsNoGraph is what a requirements file pip-compile did not write does not record.
+const requirementsNoGraph = "a requirements file records no dependency graph (pip-compile's # via comments do)"
+
+// parsePipfileLock reads Pipfile.lock's default and develop packages: ==version, or a git or path source. It
+// records no graph; the Pipfile beside it says what the project asks for (applyRoots).
 func parsePipfileLock(raw []byte) (lockResult, error) {
 	var lock map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &lock); err != nil {
 		return lockResult{}, err
 	}
-	var r lockResult
+	r := lockResult{eco: "pypi", graph: newGraph(false, false, "Pipfile.lock records which packages the project asks for (in its Pipfile), not which package requires which")}
 	for _, group := range []string{"default", "develop"} {
 		var pkgs map[string]struct {
-			Version string `json:"version"`
-			Git     string `json:"git"`
-			Path    string `json:"path"`
-			File    string `json:"file"`
+			Version  string `json:"version"`
+			Git      string `json:"git"`
+			Path     string `json:"path"`
+			File     string `json:"file"`
+			Editable bool   `json:"editable"`
 		}
 		if lock[group] == nil {
 			continue
@@ -399,39 +432,54 @@ func parsePipfileLock(raw []byte) (lockResult, error) {
 		}
 		for _, name := range sortedKeys(pkgs) {
 			p := pkgs[name]
+			n := ""
 			switch {
 			case p.Git != "":
-				r.skip(name, "", "a git dependency")
+				n = r.skip(name, "", "a git dependency")
+			case p.Editable:
+				n = r.skip(name, "", "an editable install") // as a requirements file's -e line says
 			case p.Path != "" || p.File != "":
-				r.skip(name, "", "a URL or local path")
+				n = r.skip(name, "", "a URL or local path")
 			case strings.HasPrefix(p.Version, "=="):
-				r.add(pypiPurl(name, strings.TrimPrefix(strings.TrimPrefix(p.Version, "=="), "=")))
+				n = r.add(pypiPurl(name, strings.TrimPrefix(strings.TrimPrefix(p.Version, "=="), "=")))
+			default:
+				n = r.keep(name, p.Version, "no version pinned")
 			}
+			r.graph.root(pypiName(name), n)
 		}
 	}
 	return r, nil
 }
 
 // tomlPackage is one [[package]] table of a TOML lockfile: its top-level string keys, the [package.source]
-// subtable's as source.<key>, and an inline source table as "source" (its raw text).
+// subtable's as source.<key>, an inline source table as "source" (its raw text), and the raw text of every
+// dependency array (dependencies = [...] in the table, any array in [package.optional-dependencies] and
+// [package.dev-dependencies]) as "deps", and each key of [package.dependencies] (Poetry's) as "dep:<key>".
 type tomlPackage map[string]string
 
 var (
 	tomlKey        = regexp.MustCompile(`^([A-Za-z0-9_-]+)\s*=\s*(.*)$`)
+	tomlDepKey     = regexp.MustCompile(`^"?([A-Za-z0-9_.-]+)"?\s*=`)
 	tomlLockString = regexp.MustCompile(`^"((?:[^"\\]|\\.)*)"`)
 )
 
 // tomlPackages reads the [[package]] tables of poetry.lock, uv.lock and Cargo.lock. Only what these need is
-// read: string values at the start of a line, in [[package]] itself or its [package.source] table; arrays,
-// other subtables and continuation lines are passed over.
+// read: string values at the start of a line, in [[package]] itself or its [package.source] table, and the
+// dependency arrays and tables; other arrays and subtables are passed over.
 func tomlPackages(raw []byte) ([]tomlPackage, error) {
 	var out []tomlPackage
 	var cur tomlPackage
 	table := ""
+	depth := 0 // inside a dependency array, its open brackets
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
-		line := sc.Text()
+		line, open := tomlCode(sc.Text())
+		if depth > 0 {
+			cur["deps"] += " " + line
+			depth += open
+			continue
+		}
 		if strings.HasPrefix(line, "[") {
 			table = strings.TrimSpace(line)
 			if table == "[[package]]" {
@@ -440,18 +488,33 @@ func tomlPackages(raw []byte) ([]tomlPackage, error) {
 			}
 			continue
 		}
-		if cur == nil || (table != "[[package]]" && table != "[package.source]") {
+		if cur == nil {
+			continue
+		}
+		if table == "[package.dependencies]" {
+			if m := tomlDepKey.FindStringSubmatch(line); m != nil {
+				cur["dep:"+m[1]] = "1"
+			}
 			continue
 		}
 		m := tomlKey.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
+		value := strings.TrimSpace(m[2])
+		if strings.HasPrefix(value, "[") && (table == "[[package]]" && m[1] == "dependencies" ||
+			table == "[package.optional-dependencies]" || table == "[package.dev-dependencies]") {
+			cur["deps"] += " " + value
+			_, depth = tomlCode(value)
+			continue
+		}
+		if table != "[[package]]" && table != "[package.source]" {
+			continue
+		}
 		key := m[1]
 		if table == "[package.source]" {
 			key = "source." + key
 		}
-		value := strings.TrimSpace(m[2])
 		if s := tomlLockString.FindStringSubmatch(value); s != nil {
 			cur[key] = s[1]
 		} else if strings.HasPrefix(value, "{") {
@@ -461,92 +524,271 @@ func tomlPackages(raw []byte) ([]tomlPackage, error) {
 	return out, sc.Err()
 }
 
-// parsePoetryLock reads poetry.lock: a package from a git, directory, file or URL source is not a release.
+// parsePoetryLock reads poetry.lock: a package from a git, directory, file or URL source is not a release. Each
+// package's [package.dependencies] names what it depends on; pyproject.toml what the project asks for
+// (applyRoots).
 func parsePoetryLock(raw []byte) (lockResult, error) {
 	pkgs, err := tomlPackages(raw)
 	if err != nil {
 		return lockResult{}, err
 	}
-	var r lockResult
-	for _, p := range pkgs {
+	r := lockResult{eco: "pypi", graph: newGraph(false, true, "")}
+	byName := map[string][]string{}
+	nodes := make([]string, len(pkgs))
+	for i, p := range pkgs {
 		switch p["source.type"] {
 		case "git":
-			r.skip(p["name"], p["version"], "a git dependency")
+			nodes[i] = r.skip(p["name"], p["version"], "a git dependency")
 		case "directory", "file", "url":
-			r.skip(p["name"], p["version"], "a URL or local path")
+			nodes[i] = r.skip(p["name"], p["version"], "a URL or local path")
 		default:
 			if p["name"] != "" && p["version"] != "" {
-				r.add(pypiPurl(p["name"], p["version"]))
+				purl := pypiPurl(p["name"], p["version"])
+				if p["source.type"] == "legacy" && !publicRegistry(p["source.url"], "pypi.org", "files.pythonhosted.org") {
+					purl += repositoryQualifier(p["source.url"])
+				}
+				nodes[i] = r.add(purl)
+			}
+		}
+		n := pypiName(p["name"])
+		byName[n] = append(byName[n], nodes[i])
+		r.graph.root(n, nodes[i])
+	}
+	for i, p := range pkgs {
+		for key := range p {
+			if dep, ok := strings.CutPrefix(key, "dep:"); ok {
+				for _, child := range byName[pypiName(dep)] {
+					r.graph.edge(nodes[i], child)
+				}
 			}
 		}
 	}
 	return r, nil
 }
 
-var uvSourceKind = regexp.MustCompile(`^\{\s*([A-Za-z_-]+)\s*=`)
+var (
+	uvDepName  = regexp.MustCompile(`(?:^|[\s{,])name\s*=\s*"([^"]+)"`)
+	uvDepVer   = regexp.MustCompile(`(?:^|[\s{,])version\s*=\s*"([^"]+)"`)
+	uvSourceOf = regexp.MustCompile(`^\{\s*([A-Za-z_-]+)\s*=\s*"((?:[^"\\]|\\.)*)"`)
+)
 
-// parseUVLock reads uv.lock: a package from a registry is a release; the project itself (editable or virtual)
-// is left out, and a git, path or URL source is not checked.
+// inlineTables is each top-level TOML inline table in s ({...}, nested tables and quoted strings included), with
+// its nested tables cut out: a dependency's own keys, not its source's.
+func inlineTables(s string) []string {
+	var out []string
+	var cur strings.Builder
+	depth, quote := 0, byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				if depth == 1 {
+					cur.WriteByte(c)
+					cur.WriteByte(s[i+1])
+				}
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '{':
+			depth++
+		case c == '}':
+			if depth == 1 {
+				cur.WriteByte(c)
+				out = append(out, cur.String())
+				cur.Reset()
+				depth = 0
+				continue
+			}
+			if depth > 0 {
+				depth--
+				continue
+			}
+		}
+		if depth == 1 {
+			cur.WriteByte(c)
+		}
+	}
+	return out
+}
+
+// parseUVLock reads uv.lock: a package from a registry is a release; the project itself (editable or virtual at
+// ".") asks for what it depends on, another workspace member is kept as the project's own, and a git, path or URL
+// source is not checked.
 func parseUVLock(raw []byte) (lockResult, error) {
 	pkgs, err := tomlPackages(raw)
 	if err != nil {
 		return lockResult{}, err
 	}
-	var r lockResult
-	for _, p := range pkgs {
-		kind := uvSourceKind.FindStringSubmatch(p["source"])
-		switch {
-		case kind != nil && (kind[1] == "editable" || kind[1] == "virtual"):
-			continue
-		case kind != nil && kind[1] == "git":
-			r.skip(p["name"], p["version"], "a git dependency")
-		case kind != nil && (kind[1] == "path" || kind[1] == "directory" || kind[1] == "url"):
-			r.skip(p["name"], p["version"], "a URL or local path")
-		case p["name"] != "" && p["version"] != "":
-			r.add(pypiPurl(p["name"], p["version"]))
+	r := lockResult{eco: "pypi", graph: newGraph(true, true, "")}
+	byName := map[string][]int{}
+	nodes := make([]string, len(pkgs))
+	own := make([]bool, len(pkgs))
+	for i, p := range pkgs {
+		// the source's kind is its inline table's first key: { registry = "..." }, { git = "..." }, { virtual = "." }
+		kind, where := "", ""
+		if m := uvSourceOf.FindStringSubmatch(p["source"]); m != nil {
+			kind, where = m[1], m[2]
+		}
+		switch kind {
+		case "editable", "virtual":
+			own[i] = true
+			if where != "." {
+				nodes[i] = r.keep(p["name"], p["version"], "a workspace member of this project")
+				r.graph.setDirect(nodes[i])
+			}
+		case "git":
+			nodes[i] = r.skip(p["name"], p["version"], "a git dependency")
+		case "path", "directory", "url":
+			nodes[i] = r.skip(p["name"], p["version"], "a URL or local path")
+		default:
+			if p["name"] != "" && p["version"] != "" {
+				nodes[i] = r.add(pypiPurl(p["name"], p["version"]))
+			}
+		}
+		byName[pypiName(p["name"])] = append(byName[pypiName(p["name"])], i)
+	}
+	for i, p := range pkgs {
+		for _, table := range inlineTables(p["deps"]) {
+			name := uvDepName.FindStringSubmatch(table)
+			if name == nil {
+				continue
+			}
+			version := ""
+			if v := uvDepVer.FindStringSubmatch(table); v != nil {
+				version = v[1]
+			}
+			for _, j := range byName[pypiName(name[1])] {
+				if version != "" && pkgs[j]["version"] != version {
+					continue
+				}
+				if own[i] {
+					r.graph.setDirect(nodes[j])
+				}
+				r.graph.edge(nodes[i], nodes[j])
+			}
 		}
 	}
 	return r, nil
 }
 
-// parseCargoLock reads Cargo.lock: a crate from a registry is a release; one with no source is this workspace's
-// own, and a git source is not checked.
+// parseCargoLock reads Cargo.lock: a crate from a registry is a release, a git source is not checked, and one with
+// no source is this workspace's own (a member or a path dependency): kept for the SBOM, and what it depends on is
+// direct. A dependency is written "name", "name version" or "name version (source)".
 func parseCargoLock(raw []byte) (lockResult, error) {
 	pkgs, err := tomlPackages(raw)
 	if err != nil {
 		return lockResult{}, err
 	}
-	var r lockResult
-	for _, p := range pkgs {
+	r := lockResult{eco: "cargo", graph: newGraph(true, true, "")}
+	byName := map[string][]int{}
+	nodes := make([]string, len(pkgs))
+	for i, p := range pkgs {
 		switch source := p["source"]; {
 		case source == "":
-			continue
+			nodes[i] = r.keep(p["name"], p["version"], "a package in this workspace or a local path")
+			r.graph.setDirect(nodes[i])
 		case strings.HasPrefix(source, "git+"):
-			r.skip(p["name"], p["version"], "a git dependency")
+			nodes[i] = r.skip(p["name"], p["version"], "a git dependency")
 		case strings.HasPrefix(source, "registry+") || strings.HasPrefix(source, "sparse+"):
-			r.add(fmt.Sprintf("pkg:cargo/%s@%s", p["name"], url.PathEscape(p["version"])))
+			purl := fmt.Sprintf("pkg:cargo/%s@%s", p["name"], purlVersion(p["version"]))
+			if index := source[strings.Index(source, "+")+1:]; !publicRegistry(index, "index.crates.io") &&
+				index != "https://github.com/rust-lang/crates.io-index" {
+				purl += repositoryQualifier(index)
+			}
+			nodes[i] = r.add(purl)
 		default:
-			r.skip(p["name"], p["version"], "not from a registry")
+			nodes[i] = r.skip(p["name"], p["version"], "not from a registry")
+		}
+		byName[p["name"]] = append(byName[p["name"]], i)
+	}
+	for i, p := range pkgs {
+		for _, dep := range tomlStrings(p["deps"]) {
+			fields := strings.Fields(dep)
+			if len(fields) == 0 {
+				continue
+			}
+			for _, j := range byName[fields[0]] {
+				if len(fields) > 1 && pkgs[j]["version"] != fields[1] {
+					continue
+				}
+				if p["source"] == "" {
+					r.graph.setDirect(nodes[j])
+				}
+				r.graph.edge(nodes[i], nodes[j])
+			}
 		}
 	}
 	return r, nil
 }
 
+// publicRegistry is whether a registry URL is on one of the ecosystem's public hosts (or names no host).
+func publicRegistry(registry string, hosts ...string) bool {
+	u, err := url.Parse(strings.TrimSpace(registry))
+	if err != nil || u.Host == "" {
+		return true
+	}
+	return slices.Contains(hosts, strings.ToLower(u.Hostname()))
+}
+
+// repositoryQualifier is a purl's repository_url qualifier, for a package from a registry other than its
+// ecosystem's public one (purl-spec): the same name there is another package. Credentials, a query or a fragment
+// in the URL are left out.
+func repositoryQualifier(registry string) string {
+	u, err := url.Parse(strings.TrimSpace(registry))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.User, u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = nil, "", "", "", false
+	return "?" + url.Values{"repository_url": {u.String()}}.Encode()
+}
+
+// goIndirectNote is what go.mod does not record.
+const goIndirectNote = "go.mod marks the modules the project only needs indirectly (// indirect), not which module requires them"
+
 // parseGoMod reads go.mod's requirements, with replace directives applied: a module replaced by another is that
 // module; one replaced by a local directory is not checked. The toolchain (its toolchain line, else the go line,
 // as SecurityContext reads an uploaded go.mod) is the standard library's version. go.sum is not read: it lists
-// versions a build may never use.
+// versions a build may never use. A requirement marked // indirect is transitive, any other direct.
 func parseGoMod(raw []byte) (lockResult, error) {
-	type mod struct{ path, version string }
-	var requires []mod
-	goLine, toolchain := "", ""
-	replace := map[string][2]string{} // path or path@version -> new path, new version ("" for a directory)
+	return parseGoModWith(raw, nil)
+}
+
+// goModFile is what a go.mod or go.work says: its go and toolchain lines, requirements, replace directives (path
+// or path@version -> new path, new version; "" for a directory) and, in go.work, the module directories it uses.
+type goModFile struct {
+	goLine, toolchain string
+	requires          []goRequire
+	replace           map[string][2]string
+	use               []string
+}
+
+type goRequire struct {
+	path, version string
+	indirect      bool
+}
+
+// readGoMod reads a go.mod or go.work's directives, single-line or in a block.
+func readGoMod(raw []byte) (goModFile, error) {
+	f := goModFile{replace: map[string][2]string{}}
 	block := ""
+	unquote := func(s string) string {
+		if u, err := strconv.Unquote(s); err == nil {
+			return u
+		}
+		return s
+	}
 	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
-		line := sc.Text()
+		line, comment := sc.Text(), ""
 		if i := strings.Index(line, "//"); i >= 0 {
-			line = line[:i]
+			line, comment = line[:i], line[i+2:]
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
@@ -564,29 +806,28 @@ func parseGoMod(raw []byte) (lockResult, error) {
 				continue
 			}
 		}
-		unquote := func(s string) string {
-			if u, err := strconv.Unquote(s); err == nil {
-				return u
-			}
-			return s
-		}
 		switch directive {
 		case "go":
 			if len(fields) == 1 {
-				goLine = fields[0]
+				f.goLine = fields[0]
 			}
 		case "toolchain":
 			if len(fields) == 1 {
-				toolchain = strings.TrimPrefix(fields[0], "go")
+				f.toolchain = strings.TrimPrefix(fields[0], "go")
+			}
+		case "use":
+			if len(fields) == 1 {
+				f.use = append(f.use, unquote(fields[0]))
 			}
 		case "require":
 			if len(fields) >= 2 {
-				requires = append(requires, mod{unquote(fields[0]), fields[1]})
+				indirect := slices.Contains(strings.FieldsFunc(comment, func(r rune) bool { return r == ' ' || r == ';' || r == '\t' }), "indirect")
+				f.requires = append(f.requires, goRequire{unquote(fields[0]), fields[1], indirect})
 			}
 		case "replace":
 			arrow := -1
-			for i, f := range fields {
-				if f == "=>" {
+			for i, fl := range fields {
+				if fl == "=>" {
 					arrow = i
 				}
 			}
@@ -601,72 +842,154 @@ func parseGoMod(raw []byte) (lockResult, error) {
 			if arrow+2 < len(fields) {
 				to[1] = fields[arrow+2]
 			}
-			replace[from] = to
+			f.replace[from] = to
 		}
 	}
-	var r lockResult
-	if v := cmp.Or(toolchain, goLine); goToolchain.MatchString(v) {
+	return f, sc.Err()
+}
+
+// parseGoModWith reads a go.mod in a workspace whose go.work replaces work (they win over the module's own, as the
+// go command applies them).
+func parseGoModWith(raw []byte, work map[string][2]string) (lockResult, error) {
+	f, err := readGoMod(raw)
+	r := lockResult{eco: "golang", graph: newGraph(true, false, goIndirectNote)}
+	// a development toolchain (go1.21rc2) names no release: the go line's is the one to judge
+	if v, ok := goRelease(f.toolchain, f.goLine); ok {
 		if strings.Count(v, ".") == 1 {
 			v += ".0" // go 1.20 is the release 1.20.0
 		}
-		r.add("pkg:golang/stdlib@" + v)
+		r.graph.setDirect(r.add("pkg:golang/stdlib@" + purlVersion(v)))
 	}
-	for _, m := range requires {
-		to, ok := replace[m.path+"@"+m.version]
-		if !ok {
-			to, ok = replace[m.path]
-		}
-		if ok {
-			if to[1] == "" {
-				r.skip(m.path, m.version, "replaced by a local directory")
-				continue
+	replaced := func(m goRequire) ([2]string, bool) {
+		for _, table := range []map[string][2]string{work, f.replace} {
+			if to, ok := table[m.path+"@"+m.version]; ok {
+				return to, true
 			}
-			m = mod{to[0], to[1]}
+			if to, ok := table[m.path]; ok {
+				return to, true
+			}
 		}
-		r.add(fmt.Sprintf("pkg:golang/%s@%s", m.path, url.PathEscape(m.version)))
+		return [2]string{}, false
 	}
-	return r, sc.Err()
+	for _, m := range f.requires {
+		to, ok := replaced(m)
+		n := ""
+		switch {
+		case ok && to[1] == "":
+			n = r.skip(m.path, m.version, "replaced by a local directory")
+		case ok:
+			n = r.add(fmt.Sprintf("pkg:golang/%s@%s", to[0], purlVersion(to[1])))
+		default:
+			n = r.add(fmt.Sprintf("pkg:golang/%s@%s", m.path, purlVersion(m.version)))
+		}
+		if !m.indirect {
+			r.graph.setDirect(n)
+		}
+	}
+	return r, err
 }
 
 // goToolchain is a released Go version: 1.20, 1.21.4 (not a development name such as 1.22rc1).
 var goToolchain = regexp.MustCompile(`^1\.\d+(\.\d+)?$`)
 
-// gemPlatform is a platform-specific gem's suffix: 1.15.4-x86_64-linux, 1.15.4-arm64-darwin, 9.4.3.0-java.
-var gemPlatform = regexp.MustCompile(`-(x86|x64|i[3-6]86|arm|aarch64|universal|java|jruby|mingw|mswin|ppc|s390|darwin|linux|wasm)[A-Za-z0-9_.-]*$`)
+// goRelease is the first of versions that is a released Go version.
+func goRelease(versions ...string) (string, bool) {
+	for _, v := range versions {
+		if goToolchain.MatchString(v) {
+			return v, true
+		}
+	}
+	return "", false
+}
 
-var gemSpec = regexp.MustCompile(`^    ([A-Za-z0-9_.-]+) \(([^)]+)\)$`)
+// gemVersion is a spec's version without its platform (1.15.4-x86_64-linux, 1.59.2-riscv64-linux, 9.4.3.0-java):
+// a RubyGems version never holds a "-" (a pre-release is 1.0.0.pre1), so the platform is all after the first.
+func gemVersion(v string) string {
+	v, _, _ = strings.Cut(v, "-")
+	return v
+}
+
+var (
+	gemSpec       = regexp.MustCompile(`^    ([A-Za-z0-9_.-]+) \(([^)]+)\)$`)
+	gemSpecDep    = regexp.MustCompile(`^      ([A-Za-z0-9_.-]+)(?: \(.*\))?$`)
+	gemDependency = regexp.MustCompile(`^  ([A-Za-z0-9_.-]+)(?: \(.*\))?!?$`)
+)
 
 // parseGemfileLock reads Gemfile.lock's GEM specs (four spaces in: a gem and the version installed, a platform
-// gem's version without its platform); GIT and PATH gems are not releases.
+// gem's version without its platform); GIT and PATH gems are not releases. Six spaces in, a spec lists what it
+// depends on; DEPENDENCIES lists what the Gemfile asks for.
 func parseGemfileLock(raw []byte) (lockResult, error) {
-	var r lockResult
+	r := lockResult{eco: "gem", graph: newGraph(true, true, "")}
 	section := ""
+	byName := map[string][]string{}
+	var specDeps [][2]string // spec node, dependency name
+	var direct []string
+	cur := ""
+	var remotes []string // the GEM section's remotes
 	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
 		if line != "" && !strings.HasPrefix(line, " ") {
-			section = line
+			section, cur, remotes = line, "", nil
+			continue
+		}
+		if remote, ok := strings.CutPrefix(line, "  remote: "); ok {
+			remotes = append(remotes, strings.TrimSpace(remote))
+			continue
+		}
+		if section == "DEPENDENCIES" {
+			if m := gemDependency.FindStringSubmatch(line); m != nil {
+				direct = append(direct, m[1])
+			}
+			continue
+		}
+		if m := gemSpecDep.FindStringSubmatch(line); m != nil && cur != "" {
+			specDeps = append(specDeps, [2]string{cur, m[1]})
 			continue
 		}
 		m := gemSpec.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
-		version := gemPlatform.ReplaceAllString(m[2], "")
+		version := gemVersion(m[2])
 		switch section {
 		case "GEM":
-			r.add(fmt.Sprintf("pkg:gem/%s@%s", m[1], url.PathEscape(version)))
+			purl := fmt.Sprintf("pkg:gem/%s@%s", m[1], purlVersion(version))
+			// a section with one remote other than rubygems.org: an older Bundler lists several in one section,
+			// with no saying which gem came from which
+			if len(remotes) == 1 && !publicRegistry(remotes[0], "rubygems.org") {
+				purl += repositoryQualifier(remotes[0])
+			}
+			cur = r.add(purl)
 		case "GIT":
-			r.skip(m[1], version, "a git dependency")
+			cur = r.skip(m[1], version, "a git dependency")
 		case "PATH":
-			r.skip(m[1], version, "a local path")
+			cur = r.skip(m[1], version, "a local path")
+		default:
+			cur = ""
+			continue
+		}
+		if !slices.Contains(byName[m[1]], cur) {
+			byName[m[1]] = append(byName[m[1]], cur)
+		}
+	}
+	for _, d := range specDeps {
+		for _, child := range byName[d[1]] {
+			r.graph.edge(d[0], child)
+		}
+	}
+	for _, name := range direct {
+		for _, n := range byName[name] {
+			r.graph.setDirect(n)
 		}
 	}
 	return r, sc.Err()
 }
 
 // parseComposerLock reads composer.lock's packages and packages-dev: a release version (v1.2.3 read as 1.2.3);
-// a branch (dev-main) or a path repository is not a release.
+// a branch (dev-main) or a path repository is not a release. Each package's require names what it depends on;
+// composer.json what the project asks for (applyRoots).
 func parseComposerLock(raw []byte) (lockResult, error) {
 	var lock struct {
 		Packages    []composerPackage `json:"packages"`
@@ -675,25 +998,59 @@ func parseComposerLock(raw []byte) (lockResult, error) {
 	if err := json.Unmarshal(raw, &lock); err != nil {
 		return lockResult{}, err
 	}
-	var r lockResult
-	for _, p := range append(lock.Packages, lock.PackagesDev...) {
+	r := lockResult{eco: "composer", graph: newGraph(false, true, "")}
+	all := append(lock.Packages, lock.PackagesDev...)
+	nodes := make([]string, len(all))
+	byName := map[string]string{}
+	others := map[string][]string{} // a name a package replaces or provides -> the packages that do
+	for i, p := range all {
 		version := strings.TrimPrefix(p.Version, "v")
 		switch {
 		case p.Dist.Type == "path":
-			r.skip(p.Name, p.Version, "a local path")
+			nodes[i] = r.skip(p.Name, p.Version, "a local path")
 		case strings.HasPrefix(p.Version, "dev-") || strings.HasSuffix(p.Version, "-dev"):
-			r.skip(p.Name, p.Version, "a branch, not a release")
+			nodes[i] = r.skip(p.Name, p.Version, "a branch, not a release")
 		case p.Name != "" && version != "" && strings.Contains(p.Name, "/"):
 			vendor, name := path.Split(p.Name)
-			r.add(fmt.Sprintf("pkg:composer/%s%s@%s", strings.ToLower(vendor), strings.ToLower(name), url.PathEscape(version)))
+			nodes[i] = r.add(fmt.Sprintf("pkg:composer/%s%s@%s", strings.ToLower(vendor), strings.ToLower(name), purlVersion(version)))
+		}
+		byName[strings.ToLower(p.Name)] = nodes[i]
+		r.graph.root(strings.ToLower(p.Name), nodes[i])
+		for _, other := range append(sortedKeys(p.Replace), sortedKeys(p.Provide)...) {
+			if other = strings.ToLower(other); nodes[i] != "" && !slices.Contains(others[other], nodes[i]) {
+				others[other] = append(others[other], nodes[i])
+			}
+		}
+	}
+	// what a package replaces (symfony/polyfill-php73 by polyfill-php80) or provides (psr/log-implementation by
+	// monolog) resolves to that package, where no package of the name is installed
+	resolve := func(name string) []string {
+		if n, ok := byName[name]; ok {
+			return []string{n}
+		}
+		return others[name]
+	}
+	for _, name := range sortedKeys(others) {
+		if _, ok := byName[name]; !ok {
+			r.graph.root(name, others[name][0])
+		}
+	}
+	for i, p := range all {
+		for _, dep := range sortedKeys(p.Require) {
+			for _, n := range resolve(strings.ToLower(dep)) {
+				r.graph.edge(nodes[i], n)
+			}
 		}
 	}
 	return r, nil
 }
 
 type composerPackage struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
+	Name    string            `json:"name"`
+	Version string            `json:"version"`
+	Require map[string]string `json:"require"`
+	Replace map[string]string `json:"replace"`
+	Provide map[string]string `json:"provide"`
 	Dist    struct {
 		Type string `json:"type"`
 	} `json:"dist"`
