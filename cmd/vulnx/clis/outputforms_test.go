@@ -111,7 +111,7 @@ func TestBareSBOMNotInsideFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanup()
-	defer os.Remove(path)
+	defer func() { _ = os.Remove(path) }()
 	if after := listFiles(t, dir); strings.Join(after, "\n") != strings.Join(before, "\n") {
 		t.Errorf("a bare --sbom wrote into the folder: %s", path)
 	}
@@ -159,7 +159,7 @@ func TestOfflineSBOMToStdout(t *testing.T) {
 	go func() { b, _ := io.ReadAll(r); done <- b }()
 	runErr := runFolderOffline(t.Context(), dir)
 	os.Stdout = savedStdout
-	w.Close()
+	_ = w.Close()
 	out := <-done
 	if runErr != nil {
 		t.Fatal(runErr)

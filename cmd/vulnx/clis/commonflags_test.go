@@ -31,7 +31,7 @@ func TestHelpOfflineNoUpdateCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer devnull.Close()
+	defer func() { _ = devnull.Close() }()
 	os.Stderr = devnull
 	scanCmd.SetOut(io.Discard)
 	scanCmd.SetErr(io.Discard)

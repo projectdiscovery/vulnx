@@ -415,7 +415,7 @@ func (rv resolver) resolveGradle(dirs []string, lockfiles map[string]bool) (map[
 			initScript = f.Name()
 			_, err = f.WriteString(gradleInitScript)
 			err = errors.Join(err, f.Close())
-			defer os.Remove(initScript)
+			defer func() { _ = os.Remove(initScript) }()
 		}
 		if err != nil {
 			toolErr = fmt.Errorf("the init script could not be written: %w", err)

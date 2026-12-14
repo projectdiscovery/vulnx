@@ -13,7 +13,7 @@ func TestSafelyTurnsAPanicIntoAnError(t *testing.T) {
 	}
 	err := safely(func() {
 		var m map[string]int
-		m["x"]++
+		m["x"]++ //nolint:staticcheck // the runtime panic is what this test needs
 	})
 	if err == nil || !strings.Contains(err.Error(), "assignment to entry in nil map") {
 		t.Fatalf("err = %v, want the panic's message", err)

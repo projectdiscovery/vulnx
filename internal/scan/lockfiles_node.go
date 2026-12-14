@@ -206,7 +206,7 @@ func parseNPMLock(raw []byte) (lockResult, error) {
 	for _, key := range keys {
 		// a link's target is local unless it is a package in a node_modules (../m/node_modules/n/o is not)
 		_, linked := linkName[key]
-		if key == "" || (strings.Contains(key, "node_modules/") && !(linked && !npmModulePath(key))) {
+		if key == "" || (strings.Contains(key, "node_modules/") && (!linked || npmModulePath(key))) {
 			continue
 		}
 		p := lock.Packages[key]

@@ -194,7 +194,7 @@ func (a *wheelArchive) read(e zipEntry, limit int64) ([]byte, error) {
 	case 0: // stored
 	case 8: // deflated
 		fr := flate.NewReader(rd)
-		defer fr.Close()
+		defer func() { _ = fr.Close() }()
 		rd = fr
 	default:
 		return nil, fmt.Errorf("compression method %d is not read", e.method)
