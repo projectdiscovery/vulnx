@@ -185,7 +185,11 @@ func (inv *Inventory) runtimeAdditions(ctx context.Context, read func(*os.File) 
 				name := strings.TrimSuffix(strings.TrimSuffix(label, ".app"), ".systemextension")
 				place, path, fix, owner = label, bundle, Fix{Kind: "app", Target: name, Note: "update " + name}, name
 			}
-			if existing, ok := inv.Paths[place]; ok && existing != path && (place == p.Executable || !runtimeWithin(existing, p.Executable)) {
+			existing, ok := inv.Paths[place]
+			if !ok {
+				existing, ok = a.Paths[place] // a label an earlier executable of this read has taken
+			}
+			if ok && existing != path && (place == p.Executable || !runtimeWithin(existing, p.Executable)) {
 				result.reason = "executable path collides with an existing installation label"
 				break
 			}

@@ -27,7 +27,10 @@ var (
 	// pylockVCSType is an inline vcs table's type: vcs = { type = "git", url = "..." }.
 	pylockVCSType = regexp.MustCompile(`(?:^|[\s{,])type\s*=\s*"([^"]+)"`)
 	// a dependency's index, which tells apart the packages of one name and version from two indexes
-	pylockDepIndex = regexp.MustCompile(`(?:^|[\s{,])index\s*=\s*"([^"]+)"`)
+	// (these, like the dependency's name and version, are basic ("...") or literal ('...') strings)
+	pylockDepIndex = regexp.MustCompile(`(?:^|[\s{,])index\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	pylockDepName  = regexp.MustCompile(`(?:^|[\s{,])name\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	pylockDepVer   = regexp.MustCompile(`(?:^|[\s{,])version\s*=\s*(?:"([^"]+)"|'([^']+)')`)
 	pylockLiteral  = regexp.MustCompile(`^'([^']*)'`)
 )
 
@@ -166,18 +169,18 @@ func parsePylock(raw []byte) (lockResult, error) {
 	}
 	for i, p := range pkgs {
 		for _, dep := range append(inlineTables(p.deps), p.depTables...) {
-			name := uvDepName.FindStringSubmatch(dep)
+			name := pylockDepName.FindStringSubmatch(dep)
 			if name == nil {
 				continue
 			}
 			version, index := "", ""
-			if v := uvDepVer.FindStringSubmatch(dep); v != nil {
-				version = v[1]
+			if v := pylockDepVer.FindStringSubmatch(dep); v != nil {
+				version = v[1] + v[2]
 			}
 			if v := pylockDepIndex.FindStringSubmatch(dep); v != nil {
-				index = v[1]
+				index = v[1] + v[2]
 			}
-			for _, j := range byName[pypiName(name[1])] {
+			for _, j := range byName[pypiName(name[1]+name[2])] {
 				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) {
 					r.graph.edge(nodes[i], nodes[j])
 				}

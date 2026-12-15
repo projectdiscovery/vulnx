@@ -82,6 +82,39 @@ func expandOperand(operand string, vars map[string]string, m string, ok *bool) s
 // third group; a here-string (<<<) is none.
 var dockerfileHeredoc = regexp.MustCompile(`(?:^|[^<])<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)["']?`)
 
+// dockerfileHeredocs is the delimiters of the here-documents a RUN, COPY or ADD instruction opens. The JSON form
+// (RUN ["echo", "<<EOF"]) opens none, nor does a << inside quotes, which is text.
+func dockerfileHeredocs(instruction string) []string {
+	_, rest, _ := strings.Cut(instruction, " ")
+	if strings.HasPrefix(strings.TrimSpace(rest), "[") {
+		return nil
+	}
+	var out []string
+	var quote byte
+	for i := 0; i < len(instruction); i++ {
+		c := instruction[i]
+		switch {
+		case c == '\\' && quote != '\'':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '<' && strings.HasPrefix(instruction[i:], "<<") && !strings.HasPrefix(instruction[i:], "<<<"):
+			if i > 0 && instruction[i-1] == '<' {
+				continue
+			}
+			if m := dockerfileHeredoc.FindStringSubmatch(instruction[i:]); m != nil {
+				out = append(out, m[3])
+			}
+			i++
+		}
+	}
+	return out
+}
+
 // dockerfileLines joins a Dockerfile's continued lines and drops its comments and the bodies of its here-documents
 // (a script's or a file's lines, not instructions).
 func dockerfileLines(raw []byte) []string {
@@ -108,9 +141,7 @@ func dockerfileLines(raw []byte) []string {
 		if s := strings.TrimSpace(cur.String()); s != "" {
 			lines = append(lines, s)
 			if f := strings.Fields(s); slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(f[0])) {
-				for _, m := range dockerfileHeredoc.FindAllStringSubmatch(s, -1) {
-					heredocs = append(heredocs, m[3])
-				}
+				heredocs = append(heredocs, dockerfileHeredocs(s)...)
 			}
 		}
 		cur.Reset()

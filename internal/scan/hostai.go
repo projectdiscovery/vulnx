@@ -259,6 +259,25 @@ var (
 	tomlMCPKey = regexp.MustCompile(`^(command|url|args)\s*=\s*(.*)$`)
 )
 
+// tomlClosesMulti reports whether s holds the closing delimiter d of a multi-line string. In a basic string
+// (""") a backslash escapes the next character, so an escaped quotation mark does not close it; a literal string
+// has no escapes.
+func tomlClosesMulti(s, d string) bool {
+	if d != `"""` {
+		return strings.Contains(s, d)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if strings.HasPrefix(s[i:], d) {
+			return true
+		}
+	}
+	return false
+}
+
 // tomlMCPServers reads the [mcp_servers.<name>] tables of a configuration: the command (a string or a list), its
 // arguments (a list, on one line or several), and the url of a server reached over the network. Strings are basic
 // ("...") or literal ('...'). Nothing else of the file is read (a sub-table such as its env is not). A server with
@@ -272,14 +291,14 @@ func tomlMCPServers(text string) []tomlServer {
 	for n := 0; n < len(lines); n++ {
 		line := strings.TrimSpace(lines[n])
 		if multi != "" {
-			if strings.Contains(line, multi) {
+			if tomlClosesMulti(line, multi) {
 				multi = ""
 			}
 			continue
 		}
 		if _, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "#") {
 			v = strings.TrimSpace(v)
-			if d := v[:min(3, len(v))]; (d == `"""` || d == "'''") && !strings.Contains(v[3:], d) {
+			if d := v[:min(3, len(v))]; (d == `"""` || d == "'''") && !tomlClosesMulti(v[3:], d) {
 				multi = d
 				continue
 			}

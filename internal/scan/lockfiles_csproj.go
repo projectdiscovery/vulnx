@@ -40,7 +40,8 @@ func msbuildLiteral(s string) bool {
 func parseProjectFile(raw []byte) (lockResult, error) {
 	var project struct {
 		ItemGroups []struct {
-			Refs []struct {
+			Condition string `xml:"Condition,attr"`
+			Refs      []struct {
 				Include                string `xml:"Include,attr"`
 				Update                 string `xml:"Update,attr"`
 				Remove                 string `xml:"Remove,attr"`
@@ -60,7 +61,7 @@ func parseProjectFile(raw []byte) (lockResult, error) {
 	for _, g := range project.ItemGroups {
 		for _, ref := range g.Refs {
 			version := strings.TrimSpace(cmp.Or(ref.VersionOverride, ref.VersionOverrideElement, ref.Version, ref.VersionElement))
-			conditional := strings.TrimSpace(ref.Condition) != ""
+			conditional := strings.TrimSpace(ref.Condition) != "" || strings.TrimSpace(g.Condition) != ""
 			switch include, update, remove := strings.TrimSpace(ref.Include), strings.TrimSpace(ref.Update), strings.TrimSpace(ref.Remove); {
 			case include != "":
 				if !strings.ContainsAny(include, "$;") {
