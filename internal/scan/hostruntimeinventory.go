@@ -178,18 +178,20 @@ func (inv *Inventory) runtimeAdditions(ctx context.Context, read func(*os.File) 
 			// the place: the one a static reader gave the file, else the application bundle it is inside, else
 			// its path
 			place, path, fix := p.Executable, p.Executable, binaryFix(filepath.Base(p.Executable), p.Executable, mods.main)
+			owner := ""
 			if label := labels[p.Executable]; label != "" {
 				place = label
 			} else if bundle, label := runtimeBundle(p.Executable); bundle != "" {
 				name := strings.TrimSuffix(strings.TrimSuffix(label, ".app"), ".systemextension")
-				place, path, fix = label, bundle, Fix{Kind: "app", Target: name, Note: "update " + name}
-				if _, ok := inv.OwnerApps[label]; !ok {
-					a.OwnerApps[label] = name
-				}
+				place, path, fix, owner = label, bundle, Fix{Kind: "app", Target: name, Note: "update " + name}, name
 			}
 			if existing, ok := inv.Paths[place]; ok && existing != path && (place == p.Executable || !runtimeWithin(existing, p.Executable)) {
 				result.reason = "executable path collides with an existing installation label"
 				break
+			}
+			// the owner of a bundle only this read places: a rejected collision names no owner
+			if _, ok := inv.OwnerApps[place]; owner != "" && !ok {
+				a.OwnerApps[place] = owner
 			}
 			if _, ok := inv.Paths[place]; !ok {
 				a.Paths[place] = path

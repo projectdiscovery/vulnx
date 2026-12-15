@@ -356,3 +356,19 @@ func TestRuntimeBundlePlace(t *testing.T) {
 		t.Errorf("path %q", inv.Paths["Neo Local.app"])
 	}
 }
+
+// TestRuntimeBundleCollisionNoOwner names no owner application for a bundle whose place a different bundle of the
+// same name already holds.
+func TestRuntimeBundleCollisionNoOwner(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(root, "Users/sam/Applications/Tool.app/Contents/MacOS/tool")
+	runtimeInventoryFile(t, exe)
+	inv := Inventory{Paths: map[string]string{"Tool.app": filepath.Join(root, "Applications/Tool.app")},
+		Runtime: &Runtime{Status: "partial", Processes: []Process{runtimeInventoryProcess(t, 1, exe)}}}
+	inv.enrichRuntimeInventory(context.Background(), func(*os.File) runtimeModules {
+		return runtimeModules{entries: []string{"pkg:golang/x.org/m@v1.0.0"}, goBinary: true}
+	})
+	if !strings.Contains(inv.Runtime.Processes[0].InventoryReason, "collides") || inv.OwnerApps["Tool.app"] != "" {
+		t.Errorf("reason %q owners %v", inv.Runtime.Processes[0].InventoryReason, inv.OwnerApps)
+	}
+}

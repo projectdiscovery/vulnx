@@ -99,3 +99,19 @@ func TestNpxNameTraversal(t *testing.T) {
 		t.Errorf("scoped: %q", purl)
 	}
 }
+
+// TestTomlMCPServersStrings reads \u escapes in a basic string, and no table or key inside a multi-line string.
+func TestTomlMCPServersStrings(t *testing.T) {
+	text := `notes = """
+[mcp_servers.fake]
+command = "npx"
+"""
+[mcp_servers.esc]
+command = "np\u0078"
+args = ["-y", "esc-mcp@1.0.0", 'C:\u0070ath']
+`
+	got := tomlMCPServers(text)
+	if len(got) != 1 || got[0].name != "esc" || strings.Join(got[0].command, " ") != `npx -y esc-mcp@1.0.0 C:\u0070ath` {
+		t.Errorf("%+v", got)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/projectdiscovery/vulnx/v2"
@@ -266,9 +267,23 @@ func tomlMCPServers(text string) []tomlServer {
 	var out []tomlServer
 	var cmds, args [][]string
 	cur := -1
+	multi := "" // the delimiter of a multi-line string being skipped: its lines are text, not tables or keys
 	lines := strings.Split(text, "\n")
 	for n := 0; n < len(lines); n++ {
 		line := strings.TrimSpace(lines[n])
+		if multi != "" {
+			if strings.Contains(line, multi) {
+				multi = ""
+			}
+			continue
+		}
+		if _, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "#") {
+			v = strings.TrimSpace(v)
+			if d := v[:min(3, len(v))]; (d == `"""` || d == "'''") && !strings.Contains(v[3:], d) {
+				multi = d
+				continue
+			}
+		}
 		if strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "[[") {
 			cur = -1
 			if m := tomlTable.FindStringSubmatch(line); m != nil && tomlRestIsComment(line[len(m[0]):]) {
@@ -356,6 +371,17 @@ func tomlScan(v string) (strs []string, closed bool) {
 						b.WriteByte('\n')
 					case 't':
 						b.WriteByte('\t')
+					case 'u', 'U': // \uXXXX, \UXXXXXXXX
+						n := 4
+						if v[i] == 'U' {
+							n = 8
+						}
+						if r, err := strconv.ParseUint(v[i+1:min(i+1+n, len(v))], 16, 32); err == nil && i+n < len(v) {
+							b.WriteRune(rune(r))
+							i += n
+							continue
+						}
+						b.WriteByte(v[i])
 					default:
 						b.WriteByte(v[i])
 					}
