@@ -409,6 +409,39 @@ commit-id = 'bbb222'
 	}
 }
 
+// TestPylockSharedCommit: two checkouts of one commit from different repositories stay two, each named by its URL
+// and the commit, and a dependency naming one repository links only that one.
+func TestPylockSharedCommit(t *testing.T) {
+	raw := `lock-version = '1.0'
+created-by = 'test'
+
+[[packages]]
+name = 'app'
+version = '1.0.0'
+dependencies = [{name = 'lib', vcs = {url = 'https://example.org/fork/lib.git', commit-id = 'abc'}}]
+
+[[packages]]
+name = 'lib'
+vcs = {type = 'git', url = 'https://example.org/lib.git', commit-id = 'abc'}
+
+[[packages]]
+name = 'lib'
+vcs = {type = 'git', url = 'https://example.org/fork/lib.git', commit-id = 'abc'}
+`
+	r, err := parsePylock([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := componentRef("pypi", "lib", "https://example.org/lib.git#abc")
+	fork := componentRef("pypi", "lib", "https://example.org/fork/lib.git#abc")
+	if p := r.graph.parents[upstream]; len(p) != 0 {
+		t.Errorf("upstream's parents %q: app names the fork", p)
+	}
+	if p := r.graph.parents[fork]; !slices.Equal(p, []string{"pkg:pypi/app@1.0.0"}) {
+		t.Errorf("fork's parents %q, want app (skipped %v)", p, r.skipped)
+	}
+}
+
 // TestPylockSelectorCommitAndPath: a dependency naming a commit links only the checkout at that commit, and two
 // directories of one name without a version stay two, each named by its path.
 func TestPylockSelectorCommitAndPath(t *testing.T) {

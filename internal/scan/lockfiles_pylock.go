@@ -189,17 +189,23 @@ func parsePylock(raw []byte) (lockResult, error) {
 	byName := map[string][]int{}
 	nodes := make([]string, len(pkgs))
 	// names that several entries from a source and without a version share: each is named by its commit, else its
-	// path or URL, so they stay apart
-	unversioned := map[string]int{}
+	// path or URL, so they stay apart; a commit two repositories share is named with its URL too
+	unversioned, commits := map[string]int{}, map[[2]string]int{}
 	for _, p := range pkgs {
 		if p.source != "" && p.version == "" {
 			unversioned[pypiName(p.name)]++
+			if p.commit != "" {
+				commits[[2]string{pypiName(p.name), p.commit}]++
+			}
 		}
 	}
 	for i, p := range pkgs {
 		version := p.version
 		if version == "" && unversioned[pypiName(p.name)] > 1 {
 			version = cmp.Or(p.commit, pylockWhere(p.where))
+			if p.commit != "" && p.where != "" && commits[[2]string{pypiName(p.name), p.commit}] > 1 {
+				version = pylockWhere(p.where) + "#" + p.commit
+			}
 		}
 		switch {
 		case p.name == "":
