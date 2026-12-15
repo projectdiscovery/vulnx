@@ -180,7 +180,7 @@ func checkScanForms(flags *pflag.FlagSet, args []string) error {
 			return fmt.Errorf("--sbom takes its file after an equals sign: --sbom=%s (a bare --sbom names the file itself)", file)
 		case scanSBOM == sbomStdout && !scanOffline:
 			return errors.New("--sbom=- (stdout) works only with --offline: give the SBOM a file name")
-		case scanSBOM == sbomStdout && jsonOutput:
+		case scanSBOM == sbomStdout && jsonOutput && outputFile == "": // with -o, the JSON goes to its file
 			return errors.New("--sbom=- and --json both write to stdout: give one of them a file (-o for --json)")
 		case scanSBOM != "auto" && scanSBOM != sbomStdout && isDir(scanSBOM):
 			return fmt.Errorf("--sbom=%s is a directory: name the SBOM file to write", scanSBOM)

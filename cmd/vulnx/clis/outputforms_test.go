@@ -66,6 +66,7 @@ func TestCheckScanForms(t *testing.T) {
 		{[]string{dir, "--offline", "--sbom=x.json"}, ""},
 		{[]string{dir, "--offline", "--sbom"}, ""},
 		{[]string{dir, "--offline", "--sbom=-", "-o", "x.json"}, ""},
+		{[]string{dir, "--offline", "--sbom=-", "--json", "-o", "x.json"}, ""},
 		{[]string{dir, "--offline", "--resolve", "--resolve-timeout", "5s"}, ""},
 		{[]string{"npm/lodash@4.17.20"}, ""},
 	} {
