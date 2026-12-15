@@ -722,7 +722,18 @@ func (w *folderWalk) readImages(ctx context.Context) error {
 		_ = safely(func() { // what a Compose file does not let us read is said when its images are read
 			for _, b := range composeBuilds(cleanText(raw), composeEnv(w.root, w.fsRel(dir))) {
 				dockerfile := composeDockerfile(dir, b)
-				if !queued[dockerfile] && !dockerfileName(filepath.Base(dockerfile)) && within(w.root, dockerfile) {
+				switch {
+				case queued[dockerfile]:
+				case !within(w.root, dockerfile):
+					// not read, and said: a Dockerfile that is not there, or one outside the folder
+					queued[dockerfile] = true
+					shown, _ := filepath.Rel(w.root, dockerfile)
+					if _, err := os.Lstat(dockerfile); err != nil {
+						w.notRead(f.rel, fmt.Errorf("the Dockerfile a build names, %s, does not exist", filepath.ToSlash(shown)))
+					} else {
+						w.notRead(f.rel, fmt.Errorf("the Dockerfile a build names, %s, is outside the folder", filepath.ToSlash(shown)))
+					}
+				case !dockerfileName(filepath.Base(dockerfile)):
 					queued[dockerfile] = true
 					w.imageFiles = append(w.imageFiles, imageFile{path: dockerfile, rel: w.rel(dockerfile), dockerfile: true})
 				}

@@ -78,9 +78,46 @@ func expandOperand(operand string, vars map[string]string, m string, ok *bool) s
 	return out
 }
 
-// dockerfileHeredoc is a here-document a RUN, COPY or ADD line opens (<<EOF, <<-EOF, <<"EOF"), its delimiter the
-// third group; a here-string (<<<) is none.
-var dockerfileHeredoc = regexp.MustCompile(`(?:^|[^<])<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)["']?`)
+// dockerfileHeredoc is a here-document's opening at the start of the text (<<EOF, <<-EOF, <<"EOF"), its delimiter
+// the third group.
+var dockerfileHeredoc = regexp.MustCompile(`^<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)["']?`)
+
+// heredocDelimiters is the delimiters of the here-documents a RUN, COPY or ADD line opens, given the fields after
+// the instruction: none in the JSON form (["echo", "<<EOF"] is an argument, as BuildKit reads it), and none inside
+// quotes ("<<EOF" is text). A here-string (<<<) is none.
+func heredocDelimiters(fields []string) []string {
+	for len(fields) > 0 && strings.HasPrefix(fields[0], "--") {
+		fields = fields[1:] // flags: --mount=..., --chmod=...
+	}
+	rest := strings.Join(fields, " ")
+	if strings.HasPrefix(rest, "[") {
+		return nil
+	}
+	var out []string
+	quote := byte(0)
+	for i := 0; i < len(rest); i++ {
+		switch c := rest[i]; {
+		case quote != 0:
+			if c == '\\' && quote == '"' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case c == '"' || c == '\'':
+			quote = c
+		case strings.HasPrefix(rest[i:], "<<<"):
+			i += 2
+		case c == '<' && (i == 0 || rest[i-1] != '<'):
+			if m := dockerfileHeredoc.FindStringSubmatch(rest[i:]); m != nil {
+				out = append(out, m[3])
+				i += len(m[0]) - 1
+			}
+		}
+	}
+	return out
+}
 
 // dockerfileLines joins a Dockerfile's continued lines and drops its comments and the bodies of its here-documents
 // (a script's or a file's lines, not instructions).
@@ -108,9 +145,7 @@ func dockerfileLines(raw []byte) []string {
 		if s := strings.TrimSpace(cur.String()); s != "" {
 			lines = append(lines, s)
 			if f := strings.Fields(s); slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(f[0])) {
-				for _, m := range dockerfileHeredoc.FindAllStringSubmatch(s, -1) {
-					heredocs = append(heredocs, m[3])
-				}
+				heredocs = append(heredocs, heredocDelimiters(f[1:])...)
 			}
 		}
 		cur.Reset()

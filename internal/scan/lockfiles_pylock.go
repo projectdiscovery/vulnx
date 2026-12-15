@@ -26,9 +26,8 @@ func pylockName(name string) bool {
 var (
 	// pylockVCSType is an inline vcs table's type: vcs = { type = "git", url = "..." }.
 	pylockVCSType = regexp.MustCompile(`(?:^|[\s{,])type\s*=\s*"([^"]+)"`)
-	// a dependency's index, which tells apart the packages of one name and version from two indexes
-	pylockDepIndex = regexp.MustCompile(`(?:^|[\s{,])index\s*=\s*"([^"]+)"`)
-	pylockLiteral  = regexp.MustCompile(`^'([^']*)'`)
+	// a TOML literal string: '...', no escapes
+	pylockLiteral = regexp.MustCompile(`^'([^']*)'`)
 )
 
 // pylockString is a TOML string value's text: a basic string ("...", its escapes read) or a literal one ('...').
@@ -41,6 +40,26 @@ func pylockString(value string) string {
 		return u
 	}
 	return strings.Trim(s, `"`)
+}
+
+// pylockDepFieldValue is a dependency's key = "basic" or 'literal' string, in its inline-table form. Its index
+// tells apart the packages of one name and version from two indexes.
+var pylockDepFieldValue = map[string]*regexp.Regexp{
+	"name":    pylockDepKey("name"),
+	"version": pylockDepKey("version"),
+	"index":   pylockDepKey("index"),
+}
+
+func pylockDepKey(key string) *regexp.Regexp {
+	return regexp.MustCompile(`(?:^|[\s{,])` + key + `\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')`)
+}
+
+// pylockDepField is a dependency's name, version or index, decoded from either string form; "" when absent.
+func pylockDepField(dep, key string) string {
+	if m := pylockDepFieldValue[key].FindStringSubmatch(dep); m != nil {
+		return pylockString(m[1])
+	}
+	return ""
 }
 
 // pylockPackage is what parsePylock reads of a [[packages]] table.
@@ -166,18 +185,12 @@ func parsePylock(raw []byte) (lockResult, error) {
 	}
 	for i, p := range pkgs {
 		for _, dep := range append(inlineTables(p.deps), p.depTables...) {
-			name := uvDepName.FindStringSubmatch(dep)
-			if name == nil {
+			name := pylockDepField(dep, "name")
+			if name == "" {
 				continue
 			}
-			version, index := "", ""
-			if v := uvDepVer.FindStringSubmatch(dep); v != nil {
-				version = v[1]
-			}
-			if v := pylockDepIndex.FindStringSubmatch(dep); v != nil {
-				index = v[1]
-			}
-			for _, j := range byName[pypiName(name[1])] {
+			version, index := pylockDepField(dep, "version"), pylockDepField(dep, "index")
+			for _, j := range byName[pypiName(name)] {
 				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) {
 					r.graph.edge(nodes[i], nodes[j])
 				}

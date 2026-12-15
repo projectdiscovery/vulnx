@@ -36,11 +36,13 @@ func msbuildLiteral(s string) bool {
 
 // parseProjectFile reads a .NET project file's PackageReference items: each is direct; what they depend on is not
 // recorded. An unconditional Update sets the version of the references above it, and a Remove drops them (in the
-// order MSBuild evaluates them); an Update with a Condition leaves the version unknown.
+// order MSBuild evaluates them); an Update with a Condition (its own or its ItemGroup's) leaves the version unknown,
+// and such a Remove is not applied.
 func parseProjectFile(raw []byte) (lockResult, error) {
 	var project struct {
 		ItemGroups []struct {
-			Refs []struct {
+			Condition string `xml:"Condition,attr"`
+			Refs      []struct {
 				Include                string `xml:"Include,attr"`
 				Update                 string `xml:"Update,attr"`
 				Remove                 string `xml:"Remove,attr"`
@@ -60,7 +62,8 @@ func parseProjectFile(raw []byte) (lockResult, error) {
 	for _, g := range project.ItemGroups {
 		for _, ref := range g.Refs {
 			version := strings.TrimSpace(cmp.Or(ref.VersionOverride, ref.VersionOverrideElement, ref.Version, ref.VersionElement))
-			conditional := strings.TrimSpace(ref.Condition) != ""
+			// a Condition on the item or on its ItemGroup: either may be false where MSBuild evaluates it
+			conditional := strings.TrimSpace(ref.Condition) != "" || strings.TrimSpace(g.Condition) != ""
 			switch include, update, remove := strings.TrimSpace(ref.Include), strings.TrimSpace(ref.Update), strings.TrimSpace(ref.Remove); {
 			case include != "":
 				if !strings.ContainsAny(include, "$;") {

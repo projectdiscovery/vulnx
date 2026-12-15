@@ -259,6 +259,27 @@ var (
 	tomlMCPKey = regexp.MustCompile(`^(command|url|args)\s*=\s*(.*)$`)
 )
 
+// tomlCloses is whether text holds the closing delimiter of a multi-line string: ”' anywhere (a literal string has no
+// escapes), or """ not escaped by a backslash (an odd run of them before it escapes its first quote).
+func tomlCloses(text, delim string) bool {
+	if delim != `"""` {
+		return strings.Contains(text, delim)
+	}
+	for i := 0; i+3 <= len(text); i++ {
+		if text[i:i+3] != `"""` {
+			continue
+		}
+		slashes := 0
+		for j := i - 1; j >= 0 && text[j] == '\\'; j-- {
+			slashes++
+		}
+		if slashes%2 == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // tomlMCPServers reads the [mcp_servers.<name>] tables of a configuration: the command (a string or a list), its
 // arguments (a list, on one line or several), and the url of a server reached over the network. Strings are basic
 // ("...") or literal ('...'). Nothing else of the file is read (a sub-table such as its env is not). A server with
@@ -272,14 +293,14 @@ func tomlMCPServers(text string) []tomlServer {
 	for n := 0; n < len(lines); n++ {
 		line := strings.TrimSpace(lines[n])
 		if multi != "" {
-			if strings.Contains(line, multi) {
+			if tomlCloses(line, multi) {
 				multi = ""
 			}
 			continue
 		}
 		if _, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "#") {
 			v = strings.TrimSpace(v)
-			if d := v[:min(3, len(v))]; (d == `"""` || d == "'''") && !strings.Contains(v[3:], d) {
+			if d := v[:min(3, len(v))]; (d == `"""` || d == "'''") && !tomlCloses(v[3:], d) {
 				multi = d
 				continue
 			}

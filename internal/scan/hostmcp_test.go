@@ -115,3 +115,22 @@ args = ["-y", "esc-mcp@1.0.0", 'C:\u0070ath']
 		t.Errorf("%+v", got)
 	}
 }
+
+// TestTomlMCPServersEscapedDelimiter: \""" inside a basic multi-line string is an escaped quote, not its end; a
+// literal multi-line string has no escapes.
+func TestTomlMCPServersEscapedDelimiter(t *testing.T) {
+	text := `notes = """
+\"""
+[mcp_servers.fake]
+command = 'npx'
+"""
+lit = '''
+\'''
+[mcp_servers.real]
+command = "uvx"
+`
+	got := tomlMCPServers(text)
+	if len(got) != 1 || got[0].name != "real" || strings.Join(got[0].command, " ") != "uvx" {
+		t.Errorf("%+v", got)
+	}
+}

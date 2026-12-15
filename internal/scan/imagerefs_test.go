@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -220,6 +221,42 @@ func TestFolderComposeBuildPaths(t *testing.T) {
 	}
 }
 
+// TestFolderComposeBuildNotRead: a Compose build's Dockerfile outside the folder is not read and is said so, and so
+// is one that does not exist; neither is skipped in silence.
+func TestFolderComposeBuildNotRead(t *testing.T) {
+	fakeHome(t)
+	parent := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(parent, "outside"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "outside", "custom.txt"), []byte("FROM secret:1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compose := "services:\n  out:\n    build:\n      context: .\n      dockerfile: ../outside/custom.txt\n" +
+		"  gone:\n    build:\n      context: .\n      dockerfile: missing.txt\n"
+	if err := os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(compose), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.Images) != 0 {
+		t.Errorf("images %v: nothing outside the folder is read", inv.Images)
+	}
+	notRead := strings.Join(inv.NotRead, "\n")
+	for _, want := range []string{"compose.yaml: the Dockerfile a build names, ../outside/custom.txt, is outside the folder",
+		"compose.yaml: the Dockerfile a build names, missing.txt, does not exist"} {
+		if !strings.Contains(notRead, want) {
+			t.Errorf("not read %q, want %q", inv.NotRead, want)
+		}
+	}
+}
+
 // TestReadImagesCancelled: a scan cancelled after its walk does not read on as if it were not.
 func TestReadImagesCancelled(t *testing.T) {
 	root := writeTree(t, map[string]string{"Dockerfile": "FROM alpine:3.20\n"})
@@ -232,5 +269,27 @@ func TestReadImagesCancelled(t *testing.T) {
 	}
 	if len(w.h.inv.Images) != 0 {
 		t.Errorf("images %v", w.h.inv.Images)
+	}
+}
+
+// TestDockerfileHeredocLiteralText: "<<EOF" in a JSON-form instruction or inside quotes opens no here-document, so
+// the lines after it are still read; real here-documents (quoted delimiters, flags, two on a line) still are.
+func TestDockerfileHeredocLiteralText(t *testing.T) {
+	raw := `FROM alpine:3.20
+RUN ["echo", "<<EOF"]
+FROM busybox:1
+RUN echo "<<EOF" && echo '<<X' && cat <<< "here-string"
+FROM debian:12
+RUN --mount=type=cache,target=/c <<"ONE" cat <<-TWO
+FROM not-an-image:1
+ONE
+FROM not-an-image:2
+TWO
+FROM ubuntu:24.04
+`
+	refs, _ := dockerfileImages([]byte(raw), nil)
+	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04"}
+	if !slices.Equal(refs, want) {
+		t.Errorf("refs %v, want %v", refs, want)
 	}
 }

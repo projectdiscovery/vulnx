@@ -372,3 +372,32 @@ func TestRuntimeBundleCollisionNoOwner(t *testing.T) {
 		t.Errorf("reason %q owners %v", inv.Runtime.Processes[0].InventoryReason, inv.OwnerApps)
 	}
 }
+
+// TestRuntimeInventoryBundleLabelCollision: two runtime-only executables in different bundles of one name
+// (a/Tool.app, b/Tool.app) do not share a place: the second is left unassessed, not placed in the first's bundle.
+func TestRuntimeInventoryBundleLabelCollision(t *testing.T) {
+	root := t.TempDir()
+	one := filepath.Join(root, "a/Tool.app/Contents/MacOS/tool")
+	two := filepath.Join(root, "b/Tool.app/Contents/MacOS/tool")
+	runtimeInventoryFile(t, one)
+	runtimeInventoryFile(t, two)
+	inv := Inventory{Runtime: &Runtime{Status: "partial", Processes: []Process{runtimeInventoryProcess(t, 1, one), runtimeInventoryProcess(t, 2, two)}}}
+	inv.enrichRuntimeInventory(context.Background(), func(f *os.File) runtimeModules {
+		entry := "pkg:golang/example.org/a@v1.0.0"
+		if strings.Contains(filepath.ToSlash(f.Name()), "/b/") {
+			entry = "pkg:golang/example.org/b@v1.0.0"
+		}
+		return runtimeModules{entries: []string{entry}, goBinary: true}
+	})
+	if got := inv.Paths["Tool.app"]; got != filepath.Join(root, "a/Tool.app") {
+		t.Fatalf("Tool.app is %q", got)
+	}
+	if slices.Contains(inv.FoundIn["pkg:golang/example.org/b@v1.0.0"], "Tool.app") {
+		t.Errorf("b's component placed in a's bundle: %v", inv.FoundIn)
+	}
+	for _, p := range inv.Runtime.Processes {
+		if p.Executable == two && p.Inventory != "unassessed" {
+			t.Errorf("second bundle: %+v", p)
+		}
+	}
+}

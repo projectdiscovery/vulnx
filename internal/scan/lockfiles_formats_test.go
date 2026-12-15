@@ -3,6 +3,7 @@ package scan
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -300,5 +301,83 @@ func TestCargoWithoutLock(t *testing.T) {
 				t.Errorf("%s: %v", rel, err)
 			}
 		}
+	}
+}
+
+// TestDotnetProjectGroupCondition: an ItemGroup's Condition makes its Update and Remove conditional, as an item's
+// own Condition does.
+func TestDotnetProjectGroupCondition(t *testing.T) {
+	raw := `<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Kept" Version="1.0.0" />
+    <PackageReference Include="Bumped" Version="1.0.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+    <PackageReference Remove="Kept" />
+    <PackageReference Update="Bumped" Version="2.0.0" />
+  </ItemGroup>
+</Project>`
+	r, err := parseProjectFile([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(r.entries, "pkg:nuget/Kept@1.0.0") {
+		t.Errorf("a conditional group's Remove dropped the package: %v", r.entries)
+	}
+	if len(r.entries) != 1 || len(r.skipped) != 1 || r.skipped[0].Name != "Bumped" {
+		t.Errorf("a conditional group's Update must leave the version unknown: entries %v, skipped %v", r.entries, r.skipped)
+	}
+}
+
+// TestPylockLiteralDependencyFields: a dependency's name, version and index in TOML literal strings ('...') link it
+// as basic strings do, in both the table and the inline form.
+func TestPylockLiteralDependencyFields(t *testing.T) {
+	raw := `lock-version = '1.0'
+created-by = 'test'
+
+[[packages]]
+name = 'app'
+version = '1.0.0'
+dependencies = [{name = 'lib', version = '2.0.0'}]
+
+[[packages]]
+name = 'tool'
+version = '1.0.0'
+
+[[packages.dependencies]]
+name = 'lib'
+version = '1.0.0'
+index = 'https://example.org/simple'
+
+[[packages]]
+name = 'lib'
+version = '1.0.0'
+index = 'https://example.org/simple'
+
+[[packages]]
+name = 'lib'
+version = '2.0.0'
+`
+	r, err := parsePylock([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lib1, lib2 string
+	for _, e := range r.entries {
+		switch {
+		case strings.HasPrefix(e, "pkg:pypi/lib@1.0.0"):
+			lib1 = e
+		case strings.HasPrefix(e, "pkg:pypi/lib@2.0.0"):
+			lib2 = e
+		}
+	}
+	if lib1 == "" || lib2 == "" {
+		t.Fatalf("entries %v", r.entries)
+	}
+	if got := r.graph.parents[lib2]; !slices.Equal(got, []string{"pkg:pypi/app@1.0.0"}) {
+		t.Errorf("inline literal dependency: lib 2.0.0 parents %v", got)
+	}
+	if got := r.graph.parents[lib1]; !slices.Equal(got, []string{"pkg:pypi/tool@1.0.0"}) {
+		t.Errorf("table literal dependency: lib 1.0.0 parents %v", got)
 	}
 }
