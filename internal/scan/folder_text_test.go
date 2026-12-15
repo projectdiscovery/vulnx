@@ -2,6 +2,8 @@ package scan
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -89,5 +91,28 @@ func TestFolderInvalidUTF8(t *testing.T) {
 			t.Errorf("bom-ref %q twice", c.Ref)
 		}
 		seen[c.Ref] = true
+	}
+}
+
+// TestFolderNonUTF8Directory: a lockfile in a directory whose name is not UTF-8 (Linux allows it) reads the files
+// beside it by their own names, not by the name output gives the directory.
+func TestFolderNonUTF8Directory(t *testing.T) {
+	fakeHome(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "caf\xe9")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Skipf("this file system takes only UTF-8 names: %v", err)
+	}
+	for name, body := range map[string]string{"requirements.txt": "-r base.txt\n", "base.txt": "django==3.2.0\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(inv.Entries, "pkg:pypi/django@3.2.0") {
+		t.Errorf("entries %q, not read %q", inv.Entries, inv.NotRead)
 	}
 }

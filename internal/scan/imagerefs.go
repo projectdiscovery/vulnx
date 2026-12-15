@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -77,14 +78,25 @@ func expandOperand(operand string, vars map[string]string, m string, ok *bool) s
 	return out
 }
 
-// dockerfileLines joins a Dockerfile's continued lines and drops its comments.
+// dockerfileHeredoc is a here-document a RUN, COPY or ADD line opens (<<EOF, <<-EOF, <<"EOF"), its delimiter the
+// third group; a here-string (<<<) is none.
+var dockerfileHeredoc = regexp.MustCompile(`(?:^|[^<])<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)["']?`)
+
+// dockerfileLines joins a Dockerfile's continued lines and drops its comments and the bodies of its here-documents
+// (a script's or a file's lines, not instructions).
 func dockerfileLines(raw []byte) []string {
-	var lines []string
+	var lines, heredocs []string // heredocs: the delimiters still to come, in order
 	var cur strings.Builder
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), " \t\r")
+		if len(heredocs) > 0 {
+			if strings.TrimSpace(line) == heredocs[0] {
+				heredocs = heredocs[1:]
+			}
+			continue
+		}
 		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
@@ -95,6 +107,11 @@ func dockerfileLines(raw []byte) []string {
 		cur.WriteString(line)
 		if s := strings.TrimSpace(cur.String()); s != "" {
 			lines = append(lines, s)
+			if f := strings.Fields(s); slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(f[0])) {
+				for _, m := range dockerfileHeredoc.FindAllStringSubmatch(s, -1) {
+					heredocs = append(heredocs, m[3])
+				}
+			}
 		}
 		cur.Reset()
 	}
@@ -106,11 +123,13 @@ func dockerfileLines(raw []byte) []string {
 
 // dockerfileImages reads the images a Dockerfile's FROM lines name: a build stage's name is not an image, scratch
 // is none, and an ARG's value fills a variable: the build argument given for it (args, from a Compose service that
-// builds the Dockerfile), else its default (before the first FROM, or in the stage). A build argument the
-// Dockerfile does not declare with ARG is not used, as docker build does not.
+// builds the Dockerfile), else its default. Only an ARG before the first FROM is one a FROM can use: one inside a
+// stage is that stage's. A build argument the Dockerfile does not declare with ARG is not used, as docker build
+// does not.
 func dockerfileImages(raw []byte, args map[string]string) (refs, unresolved []string) {
-	vars := map[string]string{}
+	vars := map[string]string{} // the global ARGs
 	stages := map[string]bool{}
+	inStage := false
 	add := func(list *[]string, s string) {
 		if !slices.Contains(*list, s) {
 			*list = append(*list, s)
@@ -120,6 +139,9 @@ func dockerfileImages(raw []byte, args map[string]string) (refs, unresolved []st
 		fields := strings.Fields(line)
 		switch strings.ToUpper(fields[0]) {
 		case "ARG":
+			if inStage {
+				continue
+			}
 			for _, f := range fields[1:] {
 				// ARG NAME with no default leaves NAME to a build argument: unset here when none is given
 				name, value, ok := strings.Cut(f, "=")
@@ -130,6 +152,7 @@ func dockerfileImages(raw []byte, args map[string]string) (refs, unresolved []st
 				}
 			}
 		case "FROM":
+			inStage = true
 			args := fields[1:]
 			for len(args) > 0 && strings.HasPrefix(args[0], "--") { // --platform=linux/amd64
 				args = args[1:]
@@ -284,10 +307,11 @@ func composeArgs(args any, env, out map[string]string) {
 	}
 }
 
-// composeEnv reads the .env file beside a Compose file, which Compose takes its variables from: NAME=value lines,
-// with export, quotes and comments as Compose reads them. nil when there is none.
-func composeEnv(dir string) map[string]string {
-	raw, err := fsread.ReadFile(filepath.Join(dir, ".env"), fsread.MaxConfigFile)
+// composeEnv reads the .env file beside a Compose file (dir, relative to the folder root), which Compose takes its
+// variables from: NAME=value lines, with export, quotes and comments as Compose reads them. nil when there is none,
+// or it is a link out of the folder (its values would become image names in the output).
+func composeEnv(root, dir string) map[string]string {
+	raw, err := readInFolder(root, path.Join(filepath.ToSlash(dir), ".env"), fsread.MaxConfigFile)
 	if err != nil {
 		return nil
 	}

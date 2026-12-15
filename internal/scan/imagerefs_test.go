@@ -1,6 +1,12 @@
 package scan
 
 import (
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -145,5 +151,86 @@ func TestFolderComposeImages(t *testing.T) {
 		if o, ok := got[ref]; !ok || o != open {
 			t.Errorf("image %s: %v, %v", ref, o, ok)
 		}
+	}
+}
+
+// TestDockerfileHeredocAndStageArgs: a here-document's lines are not instructions, and an ARG inside a stage does not
+// change what a later FROM reads (only the ARGs before the first FROM do, a build argument given for one included).
+func TestDockerfileHeredocAndStageArgs(t *testing.T) {
+	refs, unresolved := dockerfileImages([]byte(`ARG BASE=alpine:3.20
+ARG TOOLS
+FROM ${BASE} AS build
+RUN <<EOF
+FROM evil:1
+EOF
+COPY <<-"A" /a <<B /b
+	FROM evil:2
+	A
+FROM evil:3
+B
+RUN cat <<<"FROM x" > /dev/null
+ARG BASE=ubuntu:24.04
+ARG LOCAL=debian:12
+FROM ${BASE}
+FROM ${LOCAL}
+FROM ${TOOLS}
+`), map[string]string{"TOOLS": "busybox:1"})
+	if want := []string{"alpine:3.20", "busybox:1"}; !slices.Equal(refs, want) {
+		t.Errorf("refs %q, want %q", refs, want)
+	}
+	if want := []string{"${LOCAL}"}; !slices.Equal(unresolved, want) {
+		t.Errorf("unresolved %q, want %q", unresolved, want)
+	}
+}
+
+// TestFolderComposeBuildPaths: a Compose build's Dockerfile is found under an absolute context, and one not named
+// like a Dockerfile is read for its images too; a .env linked out of the folder is not read.
+func TestFolderComposeBuildPaths(t *testing.T) {
+	skipOnWindows(t)
+	fakeHome(t)
+	outside := writeTree(t, map[string]string{".env": "SECRET=s3cr3t\n"})
+	root := writeTree(t, map[string]string{
+		"app/Dockerfile":  "ARG BASE\nFROM ${BASE}\n",
+		"build/base.txt":  "FROM node:22\n",
+		"other/README.md": "FROM not:read\n",
+	})
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose := "services:\n  app:\n    build:\n      context: " + filepath.Join(real, "app") + "\n      args:\n        BASE: python:3.13\n" +
+		"  base:\n    build:\n      context: .\n      dockerfile: build/base.txt\n  leak:\n    image: ${SECRET}\n"
+	if err := os.WriteFile(filepath.Join(root, "compose.yaml"), []byte(compose), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, ".env"), filepath.Join(root, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, im := range inv.Images {
+		got[im.Ref] = im.Unresolved
+	}
+	want := map[string]bool{"python:3.13": false, "node:22": false, "${SECRET}": true}
+	if !maps.Equal(got, want) {
+		t.Errorf("images %v, want %v", got, want)
+	}
+}
+
+// TestReadImagesCancelled: a scan cancelled after its walk does not read on as if it were not.
+func TestReadImagesCancelled(t *testing.T) {
+	root := writeTree(t, map[string]string{"Dockerfile": "FROM alpine:3.20\n"})
+	w := &folderWalk{h: newHostReader(root, runtime.GOOS), root: root,
+		imageFiles: []imageFile{{path: filepath.Join(root, "Dockerfile"), rel: "Dockerfile", dockerfile: true}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.readImages(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("err %v", err)
+	}
+	if len(w.h.inv.Images) != 0 {
+		t.Errorf("images %v", w.h.inv.Images)
 	}
 }

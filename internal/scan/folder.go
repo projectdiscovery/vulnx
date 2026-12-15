@@ -143,6 +143,16 @@ func (w *folderWalk) rel(path string) string {
 	return validUTF8(filepath.ToSlash(rel))
 }
 
+// fsRel is a path relative to the folder, slashed, as the file system names it: what a read of a file beside it
+// starts from, where rel's name for output may have replaced bytes.
+func (w *folderWalk) fsRel(path string) string {
+	rel, err := filepath.Rel(w.root, path)
+	if err != nil {
+		return path
+	}
+	return filepath.ToSlash(rel)
+}
+
 func (w *folderWalk) collect(source, in string, entries []string, skipped []Component) {
 	for i := range entries {
 		entries[i] = validUTF8(entries[i])
@@ -269,7 +279,9 @@ func Folder(ctx context.Context, dir string, opts FolderOptions) (Inventory, err
 	if err != nil {
 		return w.h.inv, err
 	}
-	w.readImages()
+	if err := w.readImages(ctx); err != nil {
+		return w.h.inv, err
+	}
 	for i := range w.poms {
 		w.poms[i].r.keepModules(w.modules)
 	}
@@ -277,6 +289,9 @@ func Folder(ctx context.Context, dir string, opts FolderOptions) (Inventory, err
 		if err := safely(func() { w.resolveBuilds(ctx, cmp.Or(opts.ResolveTimeout, DefaultResolveTimeout)) }); err != nil {
 			w.h.inv.NotRead = append(w.h.inv.NotRead, "the Maven and Gradle resolution "+err.Error())
 		}
+	}
+	if err := ctx.Err(); err != nil { // cancelled during the reads after the walk: no inventory is complete
+		return w.h.inv, err
 	}
 	for _, p := range w.poms {
 		w.lockfile(p.rel, p.r)
@@ -484,7 +499,7 @@ func (w *folderWalk) file(path, rel string, d fs.DirEntry) {
 		dir, _ := filepath.Split(rel)
 		w.gradleDirs = append(w.gradleDirs, cmp.Or(strings.TrimSuffix(dir, "/"), "."))
 	}
-	if parse := parserFor(w.root, rel, name); parse != nil {
+	if parse := parserFor(w.root, w.fsRel(path), name); parse != nil {
 		raw, err := fsread.ReadFile(path, fsread.MaxPackageDB)
 		if err == nil {
 			var r lockResult
@@ -623,7 +638,7 @@ func reads(root, rel, name string) bool {
 // a Not read line when it leads out of the folder or nowhere. A link to a directory, or to any other file, is not
 // followed (what it leads to inside the folder is walked where it is).
 func (w *folderWalk) link(path, rel, name string) {
-	if !reads(w.root, rel, name) {
+	if !reads(w.root, w.fsRel(path), name) {
 		return
 	}
 	if _, err := filepath.EvalSymlinks(path); err != nil {
@@ -682,37 +697,67 @@ type imageFile struct {
 	dockerfile bool
 }
 
-// readImages records the container images the folder's Dockerfiles and Compose files name, in the order found.
-func (w *folderWalk) readImages() {
-	type read struct {
-		raw []byte
-		err error
-	}
-	files := make([]read, len(w.imageFiles))
+// readImages records the container images the folder's Dockerfiles and Compose files name, in the order found. The
+// Compose files are read first for the Dockerfiles they build and the build arguments they give (a Dockerfile they
+// build that the walk did not take for one by its name, build/base.txt, is read too), then each file is read again
+// for its images: no file is held for longer than its own reading. The error is the context's, when cancelled.
+func (w *folderWalk) readImages(ctx context.Context) error {
 	builds := map[string][]map[string]string{} // a Dockerfile's path -> the build arguments of each service building it
-	for i, f := range w.imageFiles {
-		raw, err := fsread.ReadFile(f.path, fsread.MaxConfigFile)
-		files[i] = read{cleanText(raw), err}
-		if err != nil || f.dockerfile {
+	queued := map[string]bool{}
+	for _, f := range w.imageFiles {
+		queued[f.path] = true
+	}
+	for _, f := range w.imageFiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if f.dockerfile {
 			continue
+		}
+		raw, err := fsread.ReadFile(f.path, fsread.MaxConfigFile)
+		if err != nil {
+			continue // said when its images are read
 		}
 		dir := filepath.Dir(f.path)
 		_ = safely(func() { // what a Compose file does not let us read is said when its images are read
-			for _, b := range composeBuilds(files[i].raw, composeEnv(dir)) {
-				dockerfile := filepath.Join(dir, filepath.FromSlash(b.context), filepath.FromSlash(b.dockerfile))
+			for _, b := range composeBuilds(cleanText(raw), composeEnv(w.root, w.fsRel(dir))) {
+				dockerfile := composeDockerfile(dir, b)
+				if !queued[dockerfile] && !dockerfileName(filepath.Base(dockerfile)) && within(w.root, dockerfile) {
+					queued[dockerfile] = true
+					w.imageFiles = append(w.imageFiles, imageFile{path: dockerfile, rel: w.rel(dockerfile), dockerfile: true})
+				}
 				builds[dockerfile] = append(builds[dockerfile], b.args)
 			}
 		})
 	}
-	for i, f := range w.imageFiles {
-		if files[i].err != nil {
-			w.notRead(f.rel, files[i].err)
+	for _, f := range w.imageFiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		raw, err := fsread.ReadFile(f.path, fsread.MaxConfigFile)
+		if err != nil {
+			w.notRead(f.rel, err)
 			continue
 		}
-		if err := safely(func() { w.images(f, files[i].raw, builds[f.path]) }); err != nil {
+		if err := safely(func() { w.images(f, cleanText(raw), builds[f.path]) }); err != nil {
 			w.notRead(f.rel, err)
 		}
 	}
+	return nil
+}
+
+// composeDockerfile is the path of the Dockerfile a Compose build in dir reads: its context relative to dir and its
+// dockerfile relative to the context, each unless absolute.
+func composeDockerfile(dir string, b composeBuild) string {
+	buildDir := filepath.FromSlash(b.context)
+	if !filepath.IsAbs(buildDir) {
+		buildDir = filepath.Join(dir, buildDir)
+	}
+	dockerfile := filepath.FromSlash(b.dockerfile)
+	if filepath.IsAbs(dockerfile) {
+		return filepath.Clean(dockerfile)
+	}
+	return filepath.Join(buildDir, dockerfile)
 }
 
 // images records the container images a Dockerfile's FROM lines or a Compose file's services name; argSets are the
@@ -730,7 +775,7 @@ func (w *folderWalk) images(f imageFile, raw []byte, argSets []map[string]string
 		}
 	} else {
 		var err error
-		if refs, unresolved, err = composeImages(raw, composeEnv(filepath.Dir(f.path))); err != nil {
+		if refs, unresolved, err = composeImages(raw, composeEnv(w.root, w.fsRel(filepath.Dir(f.path)))); err != nil {
 			w.notRead(rel, err)
 			return
 		}
