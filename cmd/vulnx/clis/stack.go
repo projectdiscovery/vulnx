@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,9 +21,12 @@ import (
 	"github.com/projectdiscovery/gologger"
 	fileutil "github.com/projectdiscovery/utils/file"
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/fsread"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/internal/termtext"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 var (
@@ -43,6 +47,9 @@ var (
 	scanHost     bool
 	scanImages   bool
 	scanNoIgnore bool
+	scanOffline  bool
+	scanResolve  bool
+	scanResolveT time.Duration
 	scanRoot     string
 
 	scanCmd = &cobra.Command{
@@ -56,13 +63,22 @@ docker-compose.yml (each service's image is pulled and scanned), or a Dockerfile
 its RUN lines install). The file is uploaded to SecurityContext and scanned there. A CycloneDX or SPDX JSON SBOM is
 read here instead and its components checked as a list.
 
-Or a folder: its lockfiles and manifests (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml,
-requirements*.txt, Pipfile.lock, poetry.lock, uv.lock, go.mod, Cargo.lock, Gemfile.lock, composer.lock) and JSON
-SBOMs are read here, with the packages installed in it (node_modules, site-packages, gem specifications), its Go
-and Rust programs and the MCP servers its own configuration starts. Only names and versions are sent; no file is
-uploaded and paths stay on this machine. What git ignores there, and repositories nested in it, are skipped
-(--no-ignore reads them). A git, local or unpinned dependency is listed as not checked. The
-images its Dockerfiles and Compose files name are listed; --images has SecurityContext pull and scan them.
+Or a folder: its lockfiles and manifests (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock,
+requirements files (requirements*.txt, requirements/*.txt, pip-compile output, and the -r and -c files they name),
+Pipfile.lock, poetry.lock, uv.lock, pylock.toml, go.mod with go.work, Cargo.lock, Gemfile.lock, composer.lock,
+mix.lock, packages.lock.json, .csproj/.fsproj/.vbproj, gradle.lockfile, pom.xml) and JSON SBOMs are read here,
+with the packages installed in it
+(node_modules, site-packages, gem specifications), its Go and Rust programs and the MCP servers its own
+configuration starts. Only names and versions are sent; no file is uploaded and paths stay on this machine. What
+git ignores there, and repositories nested in it, are skipped (--no-ignore reads them). A git, local or unpinned
+dependency is listed as not checked. The images its Dockerfiles and Compose files name are listed; --images has
+SecurityContext pull and scan them. --offline reads the folder and writes its SBOM (--sbom) without any network
+request: nothing is checked or sent. The folder's SBOM marks each component direct or transitive with the
+manifests naming it and the "dependencies" graph, keeps what is not checked (vulnx:skipped), and lists the native
+libraries its packages bundle and the images it names. --offline --resolve also runs the mvn and gradle on PATH
+(never a wrapper, in a temporary copy of the build files, each run bounded by --resolve-timeout) for what a pom.xml
+or Gradle build only names through a parent, a BOM or its build scripts, with every transitive dependency: this
+executes the project's build configuration and fetches from the registries it names, so use it in a sandbox.
 
 Or give package versions directly (arguments, --list file, or stdin), checked in one request:
   ecosystem/name@version          npm/lodash@4.17.20, pypi/django@3.2.0, maven/org.apache.logging.log4j:log4j-core@2.14.1
@@ -88,6 +104,7 @@ vulnx scan package-lock.json
 vulnx scan .
 vulnx scan ~/src/app --fail-on high --sbom
 vulnx scan ~/src/app --images
+vulnx scan ~/src/app --offline --sbom=app.cdx.json
 vulnx scan sbom.cdx.json --vex openvex -o sbom.vex.json
 vulnx scan compose.yaml --json
 vulnx scan npm/lodash@4.17.20 pypi/django@3.2.0
@@ -100,6 +117,9 @@ vulnx scan --list versions.txt --vex cyclonedx -o versions.vex.json
 cat versions.txt | vulnx scan`,
 		Args: cobra.ArbitraryArgs,
 		Run: func(cmd *cobra.Command, args []string) {
+			if err := checkScanForms(cmd.Flags(), args); err != nil {
+				gologger.Fatal().Msgf("%s", err)
+			}
 			if err := checkHostFlags(cmd.Flags(), args); err != nil {
 				gologger.Fatal().Msgf("%s", err)
 			}
@@ -140,6 +160,51 @@ cat versions.txt | vulnx scan`,
 		},
 	}
 )
+
+// folderFlags are the flags that make a lone argument a folder to scan.
+var folderFlags = []string{"sbom", "offline", "report", "fail-on", "images", "no-ignore", "resolve"}
+
+// checkScanForms refuses the flag forms that would otherwise do something other than asked, with what to write
+// instead: --sbom's path given with a space or empty, a directory or stdout where they cannot work, a folder that
+// does not exist, --resolve-timeout without --resolve and CSV from an offline scan.
+func checkScanForms(flags *pflag.FlagSet, args []string) error {
+	if flags.Changed("sbom") {
+		switch {
+		case scanSBOM == "":
+			return errors.New("--sbom= names no file: write --sbom=<file>, or a bare --sbom for vulnx-folder-<date>.cdx.json")
+		case scanSBOM == "auto" && (len(args) == 2 && (isDir(args[0]) || isDir(args[1])) || scanHost && len(args) == 1):
+			file := args[len(args)-1]
+			if len(args) == 2 && !isDir(args[0]) {
+				file = args[0] // --sbom app.cdx.json <folder>
+			}
+			return fmt.Errorf("--sbom takes its file after an equals sign: --sbom=%s (a bare --sbom names the file itself)", file)
+		case scanSBOM == sbomStdout && !scanOffline:
+			return errors.New("--sbom=- (stdout) works only with --offline: give the SBOM a file name")
+		case scanSBOM == sbomStdout && jsonOutput && outputFile == "": // with -o, the JSON goes to its file
+			return errors.New("--sbom=- and --json both write to stdout: give one of them a file (-o for --json)")
+		case scanSBOM != "auto" && scanSBOM != sbomStdout && isDir(scanSBOM):
+			return fmt.Errorf("--sbom=%s is a directory: name the SBOM file to write", scanSBOM)
+		}
+	}
+	if !scanHost && scanList == "" && scanImage == "" && len(args) == 1 && !looksLikeEntry(args[0]) {
+		if _, err := os.Stat(args[0]); errors.Is(err, fs.ErrNotExist) && slices.ContainsFunc(folderFlags, flags.Changed) {
+			return fmt.Errorf("no such directory: %s", args[0])
+		}
+	}
+	if flags.Changed("resolve-timeout") && !scanResolve {
+		return errors.New("--resolve-timeout works only with --resolve")
+	}
+	if scanOffline && outputFile != "" && isCSVOutput() {
+		return errors.New("--offline checks nothing, so there are no rows for CSV: give -o a .json file")
+	}
+	return nil
+}
+
+// isDir is whether path names an existing directory.
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
 
 // checkScanOutput refuses an -o file whose extension names no format a scan writes: .json, or .csv for the result
 // as a table (a VEX document is JSON).
@@ -210,7 +275,7 @@ func runStackScan(ctx context.Context, args []string, show int) error {
 		return writeChecked(ctx, res, show)
 	}
 	// a JSON SBOM is read here and checked as a list (one request, answered at once)
-	if raw, err := vulnx.ReadUpload(args[0]); err == nil {
+	if raw, err := fsread.ReadUpload(args[0]); err == nil {
 		if entries, format, ok := vulnx.SBOMEntries(raw); ok {
 			if len(entries) == 0 {
 				return fmt.Errorf("%s is a %s SBOM with no component that has a purl or CPE", args[0], format)
@@ -645,10 +710,13 @@ func init() {
 	scanCmd.Flags().StringVar(&scanPlat, "platform", "", "image platform, e.g. linux/arm64 (default linux/amd64)")
 	scanCmd.Flags().BoolVar(&scanHost, "host", false, "scan what is installed on this machine; sends the names and versions it finds to SecurityContext")
 	scanCmd.Flags().StringVar(&scanView, "view", "grid", "with --host, what the terminal shows: grid (findings per source and severity), actions, brief, programs, details or markdown")
-	scanCmd.Flags().StringVar(&scanSBOM, "sbom", "", "with --host: name the CycloneDX SBOM of what was checked, written beside the JSON report as vulnx-host-<date>.cdx.json unless named (an existing file is not overwritten; with --json, -o or --vex it is written only when named); with a folder: write its SBOM (vulnx-folder-<date>.cdx.json unless named)")
+	scanCmd.Flags().StringVar(&scanSBOM, "sbom", "", "write the CycloneDX SBOM to --sbom=<file> (never overwritten; readable by its owner only). With --host a bare --sbom writes vulnx-host-<date>.cdx.json beside the JSON report (with --json, -o or --vex the SBOM is written only when named). With a folder a bare --sbom writes vulnx-folder-<date>.cdx.json in the working directory, or, when that is inside the folder, a new file in the temporary directory, and prints its path; with --offline, --sbom=- writes it to stdout instead of the text")
 	scanCmd.Flags().Lookup("sbom").NoOptDefVal = "auto"
 	scanCmd.Flags().BoolVar(&scanGraph, "graph", false, "with --host: also write a local graph page of the findings (opens in a browser, nothing uploaded)")
 	scanCmd.Flags().BoolVar(&scanNoIgnore, "no-ignore", false, "with a folder: also read what its git ignore rules exclude and the repositories and worktrees nested in it")
+	scanCmd.Flags().BoolVar(&scanResolve, "resolve", false, "with --offline: resolve the folder's Maven and Gradle builds with the mvn and gradle on PATH (never a wrapper), for every transitive dependency; this EXECUTES the project's build configuration and fetches from the package registries it names, so run it only in a sandbox (vulnx itself still sends nothing)")
+	scanCmd.Flags().DurationVar(&scanResolveT, "resolve-timeout", scan.DefaultResolveTimeout, "with --resolve: how long one mvn or gradle run may take")
+	scanCmd.Flags().BoolVar(&scanOffline, "offline", false, "with a folder: read it and write its SBOM (--sbom) or --json without any network request; nothing is checked or sent")
 	scanCmd.Flags().BoolVar(&scanImages, "images", false, "with a folder: also scan the images its Dockerfiles and Compose files name (pulled by SecurityContext; only the image names are sent)")
 	scanCmd.Flags().BoolVar(&scanReport, "report", false, "with --host or a folder: upload the SBOM and print a report link that expires in 24 hours (the runtime snapshot stays local)")
 	scanCmd.Flags().StringVar(&scanFailOn, "fail-on", "", "with --host or a folder: exit 2 if a reachable finding is at or above this level: kev (known exploited), critical or high")

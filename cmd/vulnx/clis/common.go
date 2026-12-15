@@ -21,9 +21,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/formatter"
 	"github.com/projectdiscovery/gologger/levels"
 	retryablehttp "github.com/projectdiscovery/retryablehttp-go"
 	"github.com/projectdiscovery/vulnx/v2"
@@ -86,12 +88,13 @@ var (
 				return nil
 			}
 
+			applyNoColor(os.Args)
 			// A host scan prints one screen: no banner or version line above it (--verbose brings them back).
 			quietHost := cmd.Name() == "scan" && scanHost && !verbose
 			if !silent && !quietHost {
 				showBanner()
-				// Don't show version info for the version command itself
-				if cmd.Name() != "version" {
+				// Don't show version info for the version command itself, nor ask for it when nothing may be sent
+				if cmd.Name() != "version" && (cmd.Name() != "scan" || !scanOffline) {
 					showVersionInfo()
 				}
 			}
@@ -155,8 +158,8 @@ func init() {
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
 		if !silent {
 			showBanner()
-			// Don't show version info for the version command itself
-			if cmd.Name() != "version" {
+			// Don't show version info for the version command itself, nor ask for it when nothing may be sent
+			if cmd.Name() != "version" && !offlineRequested(os.Args) {
 				showVersionInfo()
 			}
 		}
@@ -166,8 +169,8 @@ func init() {
 	rootCmd.SetUsageFunc(func(cmd *cobra.Command) error {
 		if !silent {
 			showBanner()
-			// Don't show version info for the version command itself
-			if cmd.Name() != "version" {
+			// Don't show version info for the version command itself, nor ask for it when nothing may be sent
+			if cmd.Name() != "version" && !offlineRequested(os.Args) {
 				showVersionInfo()
 			}
 		}
@@ -181,7 +184,39 @@ func Execute() error {
 	// Reset bannerShown for each top-level execution
 	bannerShown = false
 	versionShown = false
+	// before parsing: a flag error is printed (as FTL, by main) without any command running
+	applyNoColor(os.Args)
 	return rootCmd.Execute()
+}
+
+// argGiven is whether a boolean flag is set on the command line (--name, or --name=true), read from the raw
+// arguments: the help, the usage and a flag error come before, or instead of, a complete parse.
+func argGiven(args []string, name string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--"+name {
+			return true
+		}
+		if v, ok := strings.CutPrefix(a, "--"+name+"="); ok {
+			b, err := strconv.ParseBool(v)
+			return err == nil && b
+		}
+	}
+	return false
+}
+
+// offlineRequested is whether this run is --offline: then nothing is sent, the update check included.
+func offlineRequested(args []string) bool {
+	return scanOffline || argGiven(args, "offline")
+}
+
+// applyNoColor makes log lines (INF, WRN, FTL) plain with --no-color.
+func applyNoColor(args []string) {
+	if noColor || argGiven(args, "no-color") {
+		gologger.DefaultLogger.SetFormatter(formatter.NewCLI(true))
+	}
 }
 
 // ensureVulnxClientInitialized initializes the global vulnxClient if it is nil.
@@ -403,10 +438,14 @@ func writeStdout(data []byte) {
 	}
 }
 
-// writeNewFile writes data to path, refusing to overwrite an existing file.
+// writeNewFile writes data to path, refusing to overwrite an existing file. The file is readable by its owner
+// only, as the dated reports are: a result or an SBOM lists paths and what is installed.
 func writeNewFile(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if errors.Is(err, fs.ErrExist) {
+		if st, statErr := os.Stat(path); statErr == nil && st.IsDir() {
+			return fmt.Errorf("%s is a directory: name a file to write", path)
+		}
 		return fmt.Errorf("output file already exists: %s", path)
 	}
 	if err != nil {
@@ -458,6 +497,9 @@ func formatNumber(n int) string {
 	return result.String()
 }
 
+// toolVersionCheck asks PDTM for the latest release (a network request).
+var toolVersionCheck = updateutils.GetToolVersionCallback
+
 // showVersionInfo displays version information like other ProjectDiscovery tools
 func showVersionInfo() {
 	if versionShown || silent || globalDisableUpdateCheck {
@@ -469,7 +511,7 @@ func showVersionInfo() {
 	currentVersion := Version
 
 	// Check for updates using PDTM API
-	latestVersion, err := updateutils.GetToolVersionCallback("vulnx", currentVersion)()
+	latestVersion, err := toolVersionCheck("vulnx", currentVersion)()
 	if err != nil {
 		// If version check fails, show error only in verbose/debug mode
 		if verbose || debug {

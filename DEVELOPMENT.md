@@ -137,10 +137,15 @@ make integration
 
 ```
 vulnx/
+├── *.go                 # package vulnx: the SecurityContext API client (search, scan, stacks, VEX)
 ├── cmd/
 │   ├── vulnx/          # Main CLI application
 │   └── integration-test/ # Integration tests
-├── internal/termtext/   # Terminal-safe text from the API
+├── internal/
+│   ├── fsread/          # Size-capped reads of regular files
+│   ├── gitignore/       # Git's ignore rules, for folder scans
+│   ├── scan/            # Host and folder inventories (vulnx scan --host, vulnx scan <dir>) and their SBOM
+│   └── termtext/        # Terminal-safe text from the API
 ├── pkg/
 │   ├── testutils/       # Integration test helpers
 │   ├── tools/           # analyze (facets) and renderer (terminal and CSV output)

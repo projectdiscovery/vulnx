@@ -1,6 +1,9 @@
 package termtext
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestClean(t *testing.T) {
 	for in, want := range map[string]string{
@@ -16,6 +19,20 @@ func TestClean(t *testing.T) {
 	} {
 		if got := Clean(in); got != want {
 			t.Errorf("Clean(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestLine keeps a name on its line: a newline in a directory name cannot forge a "Not read" row.
+func TestLine(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain/path":                         "plain/path",
+		"x\n  Not read       FAKE: injected": `x\n  Not read       FAKE: injected`,
+		"cr\rtab\there":                      `cr\rtab\there`,
+		"\x1b[31mred\x1b[0m\u202e":           "[31mred[0m",
+	} {
+		if got := Line(in); got != want || strings.ContainsAny(got, "\n\r\t") {
+			t.Errorf("Line(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/internal/termtext"
 )
 
@@ -102,12 +103,12 @@ type finding struct {
 	kind, name, version string
 	worst, mark         string
 	tier                int
-	source              string   // the source that counted it (HostSource.Name)
+	source              string   // the source that counted it (scan.Source.Name)
 	places              []string // where it was found, less the binaries that link none of its affected code
 }
 
 // findings are a host scan's affected components, most urgent first.
-func findings(inv vulnx.HostInventory, res vulnx.StackResult) []finding {
+func findings(inv scan.Inventory, res vulnx.StackResult) []finding {
 	var out []finding
 	for _, it := range res.Items {
 		if it.Status != "affected" || unreachable(it) {
@@ -187,7 +188,7 @@ func (f finding) short() string {
 // hostAction is one thing to do: a command and the names it takes (brew upgrade php mitmproxy), or a note.
 type hostAction struct {
 	tier    int
-	fix     vulnx.HostFix
+	fix     scan.Fix
 	targets []string            // what the command names, in urgency order; one note target with no command
 	why     map[string][]string // target -> the components that make it urgent
 	worst   string
@@ -214,17 +215,17 @@ func (a hostAction) line() string {
 	}
 	quoted := make([]string, len(a.targets))
 	for i, t := range a.targets {
-		quoted[i] = vulnx.ShellQuote(t)
+		quoted[i] = scan.ShellQuote(t)
 	}
 	return termtext.Clean(a.fix.Command + " " + strings.Join(quoted, " "))
 }
 
 // hostActions turns findings into updates: each place's fix, named once at its most urgent tier.
-func hostActions(inv vulnx.HostInventory, fs []finding) []hostAction {
+func hostActions(inv scan.Inventory, fs []finding) []hostAction {
 	type key struct{ kind, command, note string }
 	type target struct {
 		key  key
-		fix  vulnx.HostFix
+		fix  scan.Fix
 		name string
 	}
 	tierOf := map[target]int{}
@@ -235,7 +236,7 @@ func hostActions(inv vulnx.HostInventory, fs []finding) []hostAction {
 		for _, p := range f.places {
 			fix, ok := inv.Fixes[p]
 			if !ok {
-				fix = vulnx.HostFix{Kind: "other", Note: "update what is in " + p}
+				fix = scan.Fix{Kind: "other", Note: "update what is in " + p}
 			}
 			name := fix.Target
 			if name == "" {

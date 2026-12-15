@@ -17,6 +17,7 @@ import (
 
 	"github.com/projectdiscovery/gologger/levels"
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/spf13/pflag"
 )
 
@@ -276,5 +277,59 @@ func TestPrintHostScanFiles(t *testing.T) {
 	}
 	if !strings.Contains(out, "Add --report for a shareable link") {
 		t.Errorf("no --report hint in\n%s", out)
+	}
+}
+
+// TestCheckOfflineFlags takes --offline with a folder only, and refuses it with the flags that need SecurityContext.
+func TestCheckOfflineFlags(t *testing.T) {
+	t.Cleanup(func() { scanOffline, scanHost = false, false })
+	flags := func(set ...string) *pflag.FlagSet {
+		fs := pflag.NewFlagSet("scan", pflag.ContinueOnError)
+		var s string
+		var b bool
+		for _, name := range append(slices.Clone(offlineConflicts), "sbom") {
+			if name == "images" || name == "report" || name == "full" {
+				fs.BoolVar(&b, name, false, "")
+			} else {
+				fs.StringVar(&s, name, "", "")
+			}
+		}
+		if err := fs.Parse(set); err != nil {
+			t.Fatal(err)
+		}
+		return fs
+	}
+	scanOffline = true
+	folder := t.TempDir()
+	if err := checkHostFlags(flags("--sbom=app.cdx.json"), []string{folder}); err != nil {
+		t.Errorf("--offline with a folder: %v", err)
+	}
+	if err := checkHostFlags(flags(), []string{"npm/lodash@4.17.20"}); err == nil || !strings.Contains(err.Error(), "only with a folder") {
+		t.Errorf("--offline with package versions: %v", err)
+	}
+	for _, set := range [][]string{{"--images"}, {"--report"}, {"--vex=openvex"}, {"--fail-on=high"}, {"--full"}} {
+		if err := checkHostFlags(flags(set...), []string{folder}); err == nil || !strings.Contains(err.Error(), "needs SecurityContext") {
+			t.Errorf("--offline %v: %v", set, err)
+		}
+	}
+}
+
+// TestCheckResolveFlags takes --resolve with --offline only, and a positive --resolve-timeout.
+func TestCheckResolveFlags(t *testing.T) {
+	t.Cleanup(func() { scanOffline, scanResolve, scanResolveT = false, false, scan.DefaultResolveTimeout })
+	fs := pflag.NewFlagSet("scan", pflag.ContinueOnError)
+	fs.Duration("resolve-timeout", 0, "")
+	folder := t.TempDir()
+	scanResolve, scanResolveT = true, time.Minute
+	if err := checkHostFlags(fs, []string{folder}); err == nil || !strings.Contains(err.Error(), "only with --offline") {
+		t.Errorf("--resolve without --offline: %v", err)
+	}
+	scanOffline = true
+	if err := checkHostFlags(fs, []string{folder}); err != nil {
+		t.Errorf("--offline --resolve: %v", err)
+	}
+	scanResolveT = 0
+	if err := checkHostFlags(fs, []string{folder}); err == nil {
+		t.Error("a zero --resolve-timeout")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/vulnx/v2"
+	"github.com/projectdiscovery/vulnx/v2/internal/scan"
 	"github.com/projectdiscovery/vulnx/v2/internal/termtext"
 	"github.com/projectdiscovery/vulnx/v2/pkg/tools/renderer"
 )
@@ -36,7 +37,7 @@ type hostCounts struct {
 
 // hostGrid counts a host scan per source (in the order they were read; a source that checked nothing is left
 // out), with the totals and headline numbers.
-func hostGrid(inv vulnx.HostInventory, res vulnx.StackResult) (rows []gridRow, total gridRow, counts hostCounts) {
+func hostGrid(inv scan.Inventory, res vulnx.StackResult) (rows []gridRow, total gridRow, counts hostCounts) {
 	byName := map[string]*gridRow{}
 	for _, s := range inv.Sources {
 		if s.Sent == 0 {
@@ -92,7 +93,7 @@ func hostLabel(label string) string { return fmt.Sprintf("  %-*s", hostLabelWidt
 var hostIndent = strings.Repeat(" ", 2+hostLabelWidth)
 
 // hostFooter is the last line of the grid view, after any report links: what was scanned and how long it took.
-func hostFooter(inv vulnx.HostInventory, elapsed time.Duration, c *renderer.ColorConfig) string {
+func hostFooter(inv scan.Inventory, elapsed time.Duration, c *renderer.ColorConfig) string {
 	parts := []string{termtext.Clean(inv.OS), plural(len(inv.Entries), "component", "components")}
 	if elapsed > 0 {
 		parts = append(parts, elapsed.Round(time.Second).String())
@@ -101,14 +102,14 @@ func hostFooter(inv vulnx.HostInventory, elapsed time.Duration, c *renderer.Colo
 }
 
 // notCheckedSources counts what could not be checked per source, the largest first: "145 homebrew, 45 applications".
-func notCheckedSources(inv vulnx.HostInventory) string {
-	var sources []vulnx.HostSource
+func notCheckedSources(inv scan.Inventory) string {
+	var sources []scan.Source
 	for _, s := range inv.Sources {
 		if s.NotAssessed > 0 {
 			sources = append(sources, s)
 		}
 	}
-	slices.SortStableFunc(sources, func(a, b vulnx.HostSource) int { return b.NotAssessed - a.NotAssessed })
+	slices.SortStableFunc(sources, func(a, b scan.Source) int { return b.NotAssessed - a.NotAssessed })
 	parts := make([]string, len(sources))
 	for i, s := range sources {
 		parts[i] = formatNumber(s.NotAssessed) + " " + s.Name
@@ -159,7 +160,7 @@ func renderGrid(b *strings.Builder, kind string, rows []gridRow, total gridRow, 
 	b.WriteString("  " + dim(fmt.Sprintf("%-*s  %-11s  %-11s  %-11s  %-11s  %9s  %8s", width, kind, "CRITICAL", "HIGH", "MEDIUM", "LOW",
 		"EXPLOITED", "CHECKED")) + "\n")
 	line := func(r gridRow, bars bool) {
-		fmt.Fprintf(b, "  %-*s", width, termtext.Clean(r.Name))
+		fmt.Fprintf(b, "  %-*s", width, termtext.Line(r.Name))
 		for i, v := range r.Severity {
 			if bars {
 				b.WriteString("  " + cell(v, gridSeverities[i]))
@@ -183,7 +184,7 @@ func renderGrid(b *strings.Builder, kind string, rows []gridRow, total gridRow, 
 }
 
 // renderHostGrid is the default view, one screen: the headline numbers and, per source, its findings by severity.
-func renderHostGrid(inv vulnx.HostInventory, res vulnx.StackResult, elapsed time.Duration, c *renderer.ColorConfig) string {
+func renderHostGrid(inv scan.Inventory, res vulnx.StackResult, elapsed time.Duration, c *renderer.ColorConfig) string {
 	var b strings.Builder
 	dim := func(t string) string { return c.Colorize(t, renderer.Gray) }
 	rows, total, n := hostGrid(inv, res)
@@ -225,7 +226,7 @@ var riskSubject = map[string][2]string{
 // agentSetup is the block under the grid for what agents and editors load: what was read, then one line per kind
 // of risk with the names it applies to. These are risks in how things are set up, not known vulnerabilities, so
 // they stay out of the severity columns.
-func agentSetup(inv vulnx.HostInventory, c *renderer.ColorConfig) string {
+func agentSetup(inv scan.Inventory, c *renderer.ColorConfig) string {
 	if len(inv.AgentSurface) == 0 && len(inv.Risks) == 0 {
 		return ""
 	}
@@ -269,9 +270,9 @@ func agentSetup(inv vulnx.HostInventory, c *renderer.ColorConfig) string {
 		if len(names) == 0 {
 			continue
 		}
-		subject, says := riskSubject[kind][1], vulnx.RiskText[risk][1]
+		subject, says := riskSubject[kind][1], scan.RiskText[risk][1]
 		if len(names) == 1 {
-			subject, says = riskSubject[kind][0], vulnx.RiskText[risk][0]
+			subject, says = riskSubject[kind][0], scan.RiskText[risk][0]
 		}
 		shown := names
 		if len(shown) > 4 {
