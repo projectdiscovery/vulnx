@@ -6,6 +6,7 @@ package scan
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"fmt"
 	"path"
 	"regexp"
@@ -48,6 +49,10 @@ var pylockDepFieldValue = map[string]*regexp.Regexp{
 	"name":    pylockDepKey("name"),
 	"version": pylockDepKey("version"),
 	"index":   pylockDepKey("index"),
+	// a vcs, directory or archive selector's where and which: its url or path, and a vcs checkout's commit
+	"url":       pylockDepKey("url"),
+	"path":      pylockDepKey("path"),
+	"commit-id": pylockDepKey("commit-id"),
 }
 
 // pylockDepSource is a dependency's source selector key (vcs = {...}), which names the entry by where it comes from.
@@ -69,6 +74,7 @@ func pylockDepField(dep, key string) string {
 type pylockPackage struct {
 	name, version, index string
 	source, vcsType      string   // vcs, directory or archive: not a release
+	where, commit        string   // that source's url or path, and a vcs checkout's commit
 	deps                 string   // the raw dependencies array
 	depTables            []string // each [[packages.dependencies]] table's keys, as an inline table's
 	hasDeps              bool
@@ -153,10 +159,17 @@ func parsePylock(raw []byte) (lockResult, error) {
 				if t := pylockVCSType.FindStringSubmatch(value); t != nil {
 					cur.vcsType = t[1]
 				}
+				cur.where = cmp.Or(pylockDepField(value, "url"), pylockDepField(value, "path"))
+				cur.commit = pylockDepField(value, "commit-id")
 			}
-		case "[packages.vcs]":
-			if key == "type" {
+		case "[packages.vcs]", "[packages.directory]", "[packages.archive]":
+			switch key {
+			case "type":
 				cur.vcsType = str
+			case "url", "path":
+				cur.where = cmp.Or(cur.where, str)
+			case "commit-id":
+				cur.commit = str
 			}
 		}
 	}
@@ -168,10 +181,11 @@ func parsePylock(raw []byte) (lockResult, error) {
 		switch {
 		case p.name == "":
 			continue
+		// a checkout with no version is named by its commit, so two checkouts of one name stay two
 		case p.source == "vcs" && (p.vcsType == "git" || p.vcsType == ""):
-			nodes[i] = r.skip(p.name, p.version, "a git dependency")
+			nodes[i] = r.skip(p.name, cmp.Or(p.version, p.commit), "a git dependency")
 		case p.source == "vcs":
-			nodes[i] = r.skip(p.name, p.version, "a "+p.vcsType+" checkout")
+			nodes[i] = r.skip(p.name, cmp.Or(p.version, p.commit), "a "+p.vcsType+" checkout")
 		case p.source != "":
 			nodes[i] = r.skip(p.name, p.version, "a URL or local path")
 		case p.version == "":
@@ -187,19 +201,22 @@ func parsePylock(raw []byte) (lockResult, error) {
 		linked = linked || p.hasDeps
 	}
 	for i, p := range pkgs {
-		for _, dep := range append(inlineTables(p.deps), p.depTables...) {
+		// each dependency's own keys, and the same dependency whole, its source selector's url or path in it
+		own, whole := append(inlineTables(p.deps), p.depTables...), append(inlineTablesWhole(p.deps), p.depTables...)
+		for k, dep := range own {
 			name := pylockDepField(dep, "name")
 			if name == "" {
 				continue
 			}
 			version, index := pylockDepField(dep, "version"), pylockDepField(dep, "index")
-			source := ""
+			source, where := "", ""
 			if m := pylockDepSource.FindStringSubmatch(dep); m != nil {
-				source = m[1] // vcs, directory or archive: only an entry from that kind of source
+				// vcs, directory or archive: only an entry from that source, at that url or path
+				source, where = m[1], cmp.Or(pylockDepField(whole[k], "url"), pylockDepField(whole[k], "path"))
 			}
 			for _, j := range byName[pypiName(name)] {
 				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) &&
-					(source == "" || pkgs[j].source == source) {
+					(source == "" || pkgs[j].source == source) && (where == "" || pkgs[j].where == where) {
 					r.graph.edge(nodes[i], nodes[j])
 				}
 			}

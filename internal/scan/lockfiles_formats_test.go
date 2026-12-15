@@ -366,6 +366,49 @@ version = '1.0.0'
 	}
 }
 
+// TestPylockVCSSelectorURL: two checkouts of one name from different repositories stay two, each named by its
+// commit, and a dependency naming one repository links only that checkout.
+func TestPylockVCSSelectorURL(t *testing.T) {
+	raw := `lock-version = '1.0'
+created-by = 'test'
+
+[[packages]]
+name = 'app'
+version = '1.0.0'
+dependencies = [{name = 'lib', vcs = {url = 'https://example.org/b/lib.git'}}]
+
+[[packages]]
+name = 'lib'
+vcs = {type = 'git', url = 'https://example.org/a/lib.git', commit-id = 'aaa111'}
+
+[[packages]]
+name = 'lib'
+
+[packages.vcs]
+type = 'git'
+url = 'https://example.org/b/lib.git'
+commit-id = 'bbb222'
+`
+	r, err := parsePylock([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range r.skipped {
+		got = append(got, c.Name+"@"+c.Version)
+	}
+	if !slices.Equal(got, []string{"lib@aaa111", "lib@bbb222"}) {
+		t.Errorf("not checked %q, want the two checkouts by commit", got)
+	}
+	a, b := componentRef("pypi", "lib", "aaa111"), componentRef("pypi", "lib", "bbb222")
+	if p := r.graph.parents[a]; len(p) != 0 {
+		t.Errorf("checkout a's parents %q: app names b's repository", p)
+	}
+	if p := r.graph.parents[b]; !slices.Equal(p, []string{"pkg:pypi/app@1.0.0"}) {
+		t.Errorf("checkout b's parents %q, want app", p)
+	}
+}
+
 // TestPylockLiteralDependencyFields: a dependency's name, version and index in TOML literal strings ('...') link it
 // as basic strings do, in both the table and the inline form.
 func TestPylockLiteralDependencyFields(t *testing.T) {

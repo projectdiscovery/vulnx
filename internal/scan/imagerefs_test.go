@@ -334,9 +334,17 @@ RUN cat <<-TABS
 		FROM not-an-image:6
 	TABS
 FROM rockylinux:9
+COPY <<'END-OF' /tmp/file
+END
+FROM not-an-image:7
+END-OF
+RUN cat <<'-x'
+FROM not-an-image:8
+-x
+FROM almalinux:9
 `
 	refs, _ := dockerfileImages([]byte(raw), nil)
-	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04", "fedora:41", "rockylinux:9"}
+	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04", "fedora:41", "rockylinux:9", "almalinux:9"}
 	if !slices.Equal(refs, want) {
 		t.Errorf("refs %v, want %v", refs, want)
 	}

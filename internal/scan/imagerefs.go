@@ -78,9 +78,10 @@ func expandOperand(operand string, vars map[string]string, m string, ok *bool) s
 	return out
 }
 
-// dockerfileHeredoc is a here-document's opening at the start of the text (<<EOF, <<-EOF, <<"EOF", <<'123'), its
-// delimiter the third group: a word, which BuildKit takes with digits first too.
-var dockerfileHeredoc = regexp.MustCompile(`^<<(-?)(["']?)([A-Za-z0-9_]+)["']?`)
+// dockerfileHeredoc is a here-document's opening at the start of the text (<<EOF, <<-EOF, <<"EOF", <<'123',
+// <<'END-OF'), its delimiter the whole word: what the quotes hold (group 2 or 3), else the word up to a space or a
+// shell operator (group 4).
+var dockerfileHeredoc = regexp.MustCompile(`^<<(-?)(?:"([^"]+)"|'([^']+)'|([^\s"'<>|;&()]+))`)
 
 // skipFlags is an instruction's text after its flags (--mount=..., --chmod=...), each flag ending at the first
 // space outside quotes: --mount=type=cache,target="/tmp/my cache" is one flag.
@@ -114,6 +115,9 @@ func skipFlags(rest string) string {
 	}
 }
 
+// heredocTabs marks a <<- delimiter in heredocDelimiters' list: a byte no delimiter word holds.
+const heredocTabs = "\x00"
+
 // heredocDelimiters is the delimiters of the here-documents a RUN, COPY or ADD line opens, given its text after
 // the instruction: none in the JSON form (["echo", "<<EOF"] is an argument, as BuildKit reads it), and none inside
 // quotes ("<<EOF" is text). A here-string (<<<) is none.
@@ -140,7 +144,11 @@ func heredocDelimiters(rest string) []string {
 			i += 2
 		case c == '<' && (i == 0 || rest[i-1] != '<'):
 			if m := dockerfileHeredoc.FindStringSubmatch(rest[i:]); m != nil {
-				out = append(out, m[1]+m[3]) // "-" first for <<-: its body's lines may start with tabs
+				word := m[2] + m[3] + m[4]
+				if m[1] == "-" {
+					word = heredocTabs + word // <<-: its body's lines, the last too, may start with tabs
+				}
+				out = append(out, word)
 				i += len(m[0]) - 1
 			}
 		}
@@ -159,7 +167,7 @@ func dockerfileLines(raw []byte) []string {
 		if len(heredocs) > 0 {
 			// the delimiter alone on its line, as written: only <<- lets tabs come before it
 			end, text := heredocs[0], strings.TrimSuffix(sc.Text(), "\r")
-			if tabs, ok := strings.CutPrefix(end, "-"); ok {
+			if tabs, ok := strings.CutPrefix(end, heredocTabs); ok {
 				end, text = tabs, strings.TrimLeft(text, "\t")
 			}
 			if text == end {

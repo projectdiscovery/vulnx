@@ -589,7 +589,13 @@ var (
 
 // inlineTables is each top-level TOML inline table in s ({...}, nested tables and quoted strings included), with
 // its nested tables cut out: a dependency's own keys, not its source's.
-func inlineTables(s string) []string {
+func inlineTables(s string) []string { return inlineTablesNested(s, false) }
+
+// inlineTablesWhole is each top-level TOML inline table in s whole, its nested tables kept: a dependency's source
+// selector (vcs = {url = ...}) with it.
+func inlineTablesWhole(s string) []string { return inlineTablesNested(s, true) }
+
+func inlineTablesNested(s string, whole bool) []string {
 	var out []string
 	var cur strings.Builder
 	depth, quote := 0, byte(0)
@@ -598,7 +604,7 @@ func inlineTables(s string) []string {
 		switch {
 		case quote != 0:
 			if c == '\\' && quote == '"' && i+1 < len(s) {
-				if depth == 1 {
+				if depth == 1 || whole && depth > 0 {
 					cur.WriteByte(c)
 					cur.WriteByte(s[i+1])
 				}
@@ -612,6 +618,10 @@ func inlineTables(s string) []string {
 			quote = c
 		case c == '{':
 			depth++
+			if whole && depth > 1 {
+				cur.WriteByte(c)
+				continue
+			}
 		case c == '}':
 			if depth == 1 {
 				cur.WriteByte(c)
@@ -621,11 +631,14 @@ func inlineTables(s string) []string {
 				continue
 			}
 			if depth > 0 {
+				if whole {
+					cur.WriteByte(c)
+				}
 				depth--
 				continue
 			}
 		}
-		if depth == 1 {
+		if depth == 1 || whole && depth > 0 {
 			cur.WriteByte(c)
 		}
 	}
