@@ -49,9 +49,9 @@ func TestFolderLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// (pkg:pypi/evil comes from pythonPackages in host.go, which reads a linked dist-info: not this walk's)
+	// pkg:pypi/evil is a dist-info linked out of the folder: pythonPackages does not read it
 	if !slices.Contains(inv.Entries, "pkg:pypi/flask@2.3.3") || slices.Contains(inv.Entries, "pkg:pypi/django@3.2.0") ||
-		slices.Contains(inv.Entries, "pkg:gem/outside-gem@6.6.6") {
+		slices.Contains(inv.Entries, "pkg:gem/outside-gem@6.6.6") || slices.Contains(inv.Entries, "pkg:pypi/evil@7.7.7") {
 		t.Errorf("entries %q", inv.Entries)
 	}
 	for _, want := range []string{"api/requirements.txt: a link out of the folder", "web/package-lock.json: a link to nothing",

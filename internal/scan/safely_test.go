@@ -25,8 +25,8 @@ func TestSafelyTurnsAPanicIntoAnError(t *testing.T) {
 func TestFolderSurvivesAMalformedYarnLock(t *testing.T) {
 	fakeHome(t)
 	root := writeTree(t, map[string]string{
-		"web/yarn.lock":       "  dependencies:\n    foo \"1\"\n",
-		"py/requirements.txt": "django==3.2.0\n",
+		"web/yarn.lock":         "  dependencies:\n    foo \"1\"\n",
+		"z-py/requirements.txt": "django==3.2.0\n", // walked after web/yarn.lock
 	})
 	inv, err := Folder(context.Background(), root, FolderOptions{})
 	if err != nil {
