@@ -181,10 +181,11 @@ func pomParents(path, root string, p pomProject) (chain []pomProject, remote str
 		if st, err := os.Stat(next); err == nil && st.IsDir() {
 			next = filepath.Join(next, "pom.xml")
 		}
-		if inside, err := filepath.Rel(root, next); err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+		real, inside := realInside(root, next) // its links followed: a link out of the folder is not read
+		if !inside {
 			return chain, coords // the folder's own files only
 		}
-		parent, err := readPOM(next)
+		parent, err := readPOM(real)
 		group := parent.GroupID
 		if group == "" {
 			group = parent.Parent.GroupID
@@ -246,9 +247,15 @@ type pomModel struct {
 	props map[string]string
 }
 
-// resolve expands the references in s; missing is the first one nothing in the folder defines.
+// maxPOMValue bounds what a value expands to: properties each referring to another several times would otherwise
+// grow it exponentially over the rounds.
+const maxPOMValue = 4 << 10
+
+// resolve expands the references in s; missing is the first one nothing in the folder defines. A value that does
+// not resolve in 10 rounds (a cycle) or would grow past maxPOMValue is missing as a whole.
 func (m pomModel) resolve(s string) (out, missing string) {
 	s = strings.TrimSpace(s)
+	written := s
 	for range 10 {
 		if !strings.Contains(s, "${") {
 			return s, ""
@@ -257,19 +264,29 @@ func (m pomModel) resolve(s string) (out, missing string) {
 			return s, nested // Maven does not expand one either
 		}
 		missing = ""
+		size, over := len(s), false
 		s = pomProperty.ReplaceAllStringFunc(s, func(ref string) string {
 			name := ref[2 : len(ref)-1]
-			if v, ok := m.props[name]; ok {
-				return v
+			if v, ok := m.props[name]; ok && !over {
+				if size += len(v) - len(ref); size <= maxPOMValue {
+					return v
+				}
+				over = true
 			}
 			if missing == "" {
 				missing = ref
 			}
 			return ref
 		})
+		if over {
+			return written, written
+		}
 		if missing != "" {
 			return s, missing
 		}
+	}
+	if !strings.Contains(s, "${") {
+		return s, "" // the last round resolved it
 	}
 	return s, s
 }
@@ -298,6 +315,8 @@ func parsePOM(path, root string) (lockResult, error) {
 		for _, d := range c.Management {
 			g, _ := m.resolve(d.GroupID)
 			a, _ := m.resolve(d.ArtifactID)
+			d.Type, _ = m.resolve(d.Type) // a type or classifier from a property is matched and named as it expands
+			d.Classifier, _ = m.resolve(d.Classifier)
 			if d.Scope == "import" {
 				imports++ // a BOM: its versions need a Maven resolution
 				continue
@@ -316,6 +335,8 @@ func parsePOM(path, root string) (lockResult, error) {
 		for _, d := range c.Dependencies {
 			g, _ := m.resolve(d.GroupID)
 			a, _ := m.resolve(d.ArtifactID)
+			d.Type, _ = m.resolve(d.Type)
+			d.Classifier, _ = m.resolve(d.Classifier)
 			dk := d.key(g, a)
 			if _, seen := deps[dk]; !seen {
 				order = append(order, dk)
@@ -346,6 +367,8 @@ func parsePOM(path, root string) (lockResult, error) {
 			r.graph.setDirect(r.skip(key, written, "version from "+missing+", a nested property reference Maven does not expand"))
 		case missing != "":
 			r.graph.setDirect(r.skip(key, written, "version from "+missing+", a property not defined in the folder"))
+		case v == "":
+			r.graph.setDirect(r.skip(key, "", "no version: "+written+" expands to nothing"))
 		case pomEntity.MatchString(v):
 			r.graph.setDirect(r.skip(key, v, "version from an XML entity the pom.xml's DTD declares, not expanded here"))
 		case strings.HasPrefix(v, "[") || strings.HasPrefix(v, "("):

@@ -1,6 +1,8 @@
 package scan
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -190,5 +192,59 @@ func TestPOMSameNameNotModule(t *testing.T) {
 	}
 	if !slices.Equal(r.entries, []string{"pkg:maven/org.apache.commons/commons-text@1.9"}) || len(r.kept) != 2 {
 		t.Errorf("entries %q kept %+v", r.entries, r.kept)
+	}
+}
+
+// TestPOMPropertyExpansion: a chain resolved by the tenth and last round is a version; one that expands to nothing
+// is not; properties that grow a value exponentially stop at maxPOMValue, unresolved; a type and a classifier from
+// properties match the dependency management and name the purl.
+func TestPOMPropertyExpansion(t *testing.T) {
+	var props strings.Builder
+	for i := range 9 {
+		fmt.Fprintf(&props, "<p%d>${p%d}</p%d>", i, i+1, i)
+	}
+	props.WriteString("<p9>1.2</p9><empty></empty>")
+	for i := range 5 { // b0 = 1.0, each next b holding the previous one 16 times
+		fmt.Fprintf(&props, "<b%d>%s</b%d>", i+1, strings.Repeat(fmt.Sprintf("${b%d}", i), 16), i+1)
+	}
+	props.WriteString("<b0>1.0</b0><cls>linux</cls><typ>test-jar</typ>")
+	entries, skipped := pomReading(t, map[string]string{"pom.xml": `<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>
+<properties>` + props.String() + `</properties>
+<dependencyManagement><dependencies>
+<dependency><groupId>m</groupId><artifactId>c</artifactId><version>3.0</version><classifier>${cls}</classifier><type>${typ}</type></dependency>
+</dependencies></dependencyManagement><dependencies>
+<dependency><groupId>x</groupId><artifactId>chain</artifactId><version>${p0}</version></dependency>
+<dependency><groupId>x</groupId><artifactId>empty</artifactId><version>${empty}</version></dependency>
+<dependency><groupId>x</groupId><artifactId>bomb</artifactId><version>${b5}</version></dependency>
+<dependency><groupId>m</groupId><artifactId>c</artifactId><classifier>linux</classifier><type>${typ}</type></dependency>
+</dependencies></project>`}, "pom.xml")
+	if want := []string{"pkg:maven/m/c@3.0?classifier=linux&type=test-jar", "pkg:maven/x/chain@1.2"}; !slices.Equal(entries, want) {
+		t.Errorf("entries %q, want %q", entries, want)
+	}
+	if got := skipped["x:empty"]; got.Reason != "no version: ${empty} expands to nothing" {
+		t.Errorf("empty: %+v", got)
+	}
+	if got := skipped["x:bomb"]; got.Version != "${b5}" || len(got.Reason) > 200 {
+		t.Errorf("bomb: %+v", got)
+	}
+}
+
+// TestPOMParentLinkOut: a parent pom.xml reached through a link out of the folder is not read: the parent is
+// remote.
+func TestPOMParentLinkOut(t *testing.T) {
+	skipOnWindows(t)
+	outside := writeTree(t, map[string]string{"pom.xml": `<project><groupId>g</groupId><artifactId>par</artifactId><version>1</version>
+		<properties><lv>3.1</lv></properties></project>`})
+	root := writeTree(t, map[string]string{"kid/pom.xml": `<project><parent><groupId>g</groupId><artifactId>par</artifactId><version>1</version></parent>
+		<artifactId>kid</artifactId><dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId><version>${lv}</version></dependency></dependencies></project>`})
+	if err := os.Symlink(filepath.Join(outside, "pom.xml"), filepath.Join(root, "pom.xml")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := parsePOM(filepath.Join(root, "kid", "pom.xml"), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.entries) != 0 || len(r.skipped) != 1 || !strings.Contains(r.skipped[0].Reason, "not defined in the folder") {
+		t.Errorf("entries %q, skipped %+v", r.entries, r.skipped)
 	}
 }
