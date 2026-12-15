@@ -19,12 +19,19 @@ import (
 // scanning machine; an older Berkeley DB or ndb database is read by the rpm program on PATH. This machine's own
 // database is asked of rpm first, as before, and read here only when rpm is not installed.
 func rpmPackages(ctx context.Context, fs rootFS, root string) ([]osPackage, error) {
+	// the first directory holding a database (SQLite, Berkeley DB or ndb), else the first there: an empty
+	// var/lib/rpm left beside the database in usr/lib/sysimage/rpm is not the database
 	dbDir := ""
 	for _, rel := range []string{"var/lib/rpm", "usr/lib/sysimage/rpm"} {
 		if d, err := fs.resolve(filepath.Join(root, rel)); err == nil {
 			if st, err := os.Stat(d); err == nil && st.IsDir() {
-				dbDir = d
-				break
+				if dbDir == "" {
+					dbDir = d
+				}
+				if rpmDatabaseIn(fs, d) {
+					dbDir = d
+					break
+				}
 			}
 		}
 	}
@@ -61,6 +68,17 @@ func rpmPackages(ctx context.Context, fs rootFS, root string) ([]osPackage, erro
 		pkgs = append(pkgs, osPackage{name: f[0], epoch: f[1], version: f[2], arch: f[3], source: f[4]})
 	}
 	return pkgs, nil
+}
+
+// rpmDatabaseIn is whether a directory holds an RPM database file: rpmdb.sqlite, Berkeley DB's Packages or ndb's
+// Packages.db.
+func rpmDatabaseIn(fs rootFS, dir string) bool {
+	for _, name := range []string{"rpmdb.sqlite", "Packages", "Packages.db"} {
+		if fs.lexists(filepath.Join(dir, name)) {
+			return true
+		}
+	}
+	return false
 }
 
 // rpmProgram is the rpm program to run: /usr/bin/rpm, else rpm on PATH; "" when there is none. A variable so a
@@ -137,10 +155,11 @@ func rpmHeaderPackage(blob []byte) (osPackage, error) {
 	store := blob[8+il*16 : 8+il*16+dl]
 	var p osPackage
 	var version, release string
+	decoded := map[uint32]bool{} // each tag read is decoded once: a crafted header repeating one is not read again
 	for i := uint64(0); i < il; i++ {
 		e := blob[8+i*16:]
 		tag, typ, off := binary.BigEndian.Uint32(e), binary.BigEndian.Uint32(e[4:]), uint64(binary.BigEndian.Uint32(e[8:]))
-		if off >= uint64(len(store)) {
+		if off >= uint64(len(store)) || decoded[tag] {
 			continue
 		}
 		str := func() string {
@@ -152,6 +171,10 @@ func rpmHeaderPackage(blob []byte) (osPackage, error) {
 				s = s[:n]
 			}
 			return string(s)
+		}
+		switch tag {
+		case rpmTagName, rpmTagVersion, rpmTagRelease, rpmTagArch, rpmTagSourceRPM, rpmTagEpoch:
+			decoded[tag] = true
 		}
 		switch tag {
 		case rpmTagName:

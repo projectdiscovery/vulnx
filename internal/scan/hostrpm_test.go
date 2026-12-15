@@ -2,8 +2,10 @@ package scan
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -92,5 +94,47 @@ func TestRPMSQLiteDamaged(t *testing.T) {
 	}
 	if _, err := rpmHeaderPackage([]byte{0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff}); err == nil {
 		t.Error("a header whose store overruns it")
+	}
+}
+
+// TestHostRPMEmptyVarLib reads the database in usr/lib/sysimage/rpm when var/lib/rpm is an empty directory.
+func TestHostRPMEmptyVarLib(t *testing.T) {
+	skipOnWindows(t)
+	root := t.TempDir()
+	writeFile(t, root, "etc/os-release", "ID=rhel\nVERSION_ID=9.4\n")
+	copyRPMDB(t, root, "usr/lib/sysimage/rpm/rpmdb.sqlite")
+	if err := os.MkdirAll(filepath.Join(root, "var/lib/rpm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := Host(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Source != "rpm" || len(inv.Entries) != 42 {
+		t.Fatalf("%s %d %q", inv.Source, len(inv.Entries), inv.NotRead)
+	}
+}
+
+// TestRPMHeaderRepeatedTag decodes a tag a header repeats once: a crafted header cannot make the reader copy its
+// whole store per entry.
+func TestRPMHeaderRepeatedTag(t *testing.T) {
+	const entries, store = 2000, 1 << 20
+	blob := make([]byte, 8+entries*16+store)
+	binary.BigEndian.PutUint32(blob, entries)
+	binary.BigEndian.PutUint32(blob[4:], store)
+	for i := 0; i < entries; i++ {
+		e := blob[8+i*16:]
+		binary.BigEndian.PutUint32(e, rpmTagName)
+		binary.BigEndian.PutUint32(e[4:], 6) // STRING
+	}
+	for i := 8 + entries*16; i < len(blob); i++ {
+		blob[i] = 'a' // no NUL: each read runs to the store's end
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _ = rpmHeaderPackage(blob)
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 64<<20 {
+		t.Errorf("allocated %d bytes for one header", n)
 	}
 }
