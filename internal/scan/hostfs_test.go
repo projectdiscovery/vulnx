@@ -222,14 +222,14 @@ func TestHostPackageDatabaseUnreadable(t *testing.T) {
 }
 
 // TestHostOSReleaseForms reads os-release as systemd does: comments, blanks around =, export, quotes, CRLF, and the
-// first ID winning.
+// last ID winning.
 func TestHostOSReleaseForms(t *testing.T) {
 	for in, want := range map[string]string{
 		"ID=debian\nVERSION_ID=12\n":                   "debian 12",
 		"ID=\"debian\" # comment\nVERSION_ID=\"12\" ":  "debian 12",
 		"ID = debian\nVERSION_ID = 12\n":               "debian 12",
 		"export ID=debian\nexport VERSION_ID=12\n":     "debian 12",
-		"ID=ubuntu\nVERSION_ID=\"22.04\"\nID=debian\n": "ubuntu 22.04",
+		"ID=ubuntu\nVERSION_ID=\"22.04\"\nID=debian\n": "debian 22.04",
 		"# ID=evil\nID='rhel'\nVERSION_ID='9.4'\n":     "rhel 9.4",
 		"ID=Debian\r\nVERSION_ID=12\r\n":               "debian 12",
 		"ID=debian\t#x\nVERSION_ID=\"1\"'2'\n":         "debian 12",

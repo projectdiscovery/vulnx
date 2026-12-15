@@ -37,6 +37,7 @@ import (
 	"debug/macho"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -594,9 +595,8 @@ func osRelease(fs rootFS, root string) (id, version string, found bool, err erro
 
 // parseOSRelease reads ID and VERSION_ID the way systemd reads os-release: comment lines and blank lines are
 // skipped, an "export " prefix and blanks around = are allowed, a value is unquoted (up to a blank or a #) or
-// quoted, and the first assignment of a key counts.
+// quoted, and a later assignment of a key replaces an earlier one.
 func parseOSRelease(raw []byte) (id, version string) {
-	var haveID, haveVersion bool
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -611,13 +611,9 @@ func parseOSRelease(raw []byte) (id, version string) {
 		}
 		switch strings.TrimSpace(k) {
 		case "ID":
-			if !haveID {
-				id, haveID = strings.ToLower(osReleaseValue(v)), true
-			}
+			id = strings.ToLower(osReleaseValue(v))
 		case "VERSION_ID":
-			if !haveVersion {
-				version, haveVersion = osReleaseValue(v), true
-			}
+			version = osReleaseValue(v)
 		}
 	}
 	return id, version
@@ -1275,8 +1271,17 @@ func recordMatches(fs rootFS, dir string, d pyDist) int {
 	if err != nil {
 		return 0
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		f := strings.Split(strings.TrimSpace(line), ",")
+	// RECORD is CSV: a path holding a comma or a quote is quoted
+	rows := csv.NewReader(bytes.NewReader(raw))
+	rows.FieldsPerRecord, rows.LazyQuotes = -1, true
+	for {
+		f, err := rows.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			continue
+		}
 		if len(f) < 2 || !strings.HasSuffix(f[0], ".py") || strings.HasPrefix(f[0], "..") || strings.HasPrefix(f[0], "/") ||
 			strings.Contains(f[0], ".dist-info/") || !strings.HasPrefix(f[1], "sha256=") {
 			continue
@@ -1485,11 +1490,11 @@ func (h *hostReader) readOneExecutable(name, path string, b *binaryModules, inBu
 	if err != nil || !st.Mode().IsRegular() || (st.Mode()&0o111 == 0 && !inBundle) || st.Size() > runtimeExecutableSize {
 		return // not marked read: a bundle's walk reads a file without an execute bit
 	}
-	h.binSeen[real] = false
 	if backupName.MatchString(filepath.Base(path)) {
 		h.backups++
-		return
+		return // not marked read: the file may be reached under its active name too
 	}
+	h.binSeen[real] = false
 	place := func(main string) string {
 		if owner := h.ownerPlace(real); owner != "" {
 			return owner
@@ -1824,13 +1829,14 @@ func (h *hostReader) homebrew() {
 					byContents++
 					continue
 				}
+				// a keg with nothing to run is data before it is looked up by repository
+				if !hasExecutable(h.fs, keg) {
+					h.inv.DataOnly = append(h.inv.DataOnly, Component{Name: n.Name(), Version: v.Name(), Source: "homebrew"})
+					continue
+				}
 				if repo := formulaRepository(h.fs, keg, n.Name()); repo != "" && !brewSlices[base] {
 					h.inv.Pending = append(h.inv.Pending, Pending{Name: n.Name(), Version: v.Name(), Source: "homebrew",
 						Repository: repo, FoundIn: in})
-					continue
-				}
-				if !hasExecutable(h.fs, keg) {
-					h.inv.DataOnly = append(h.inv.DataOnly, Component{Name: n.Name(), Version: v.Name(), Source: "homebrew"})
 					continue
 				}
 				notAssessed = append(notAssessed, Component{Name: n.Name(), Version: v.Name()})
@@ -1969,7 +1975,11 @@ func hasExecutable(fs rootFS, dir string) bool {
 // formula's product. A keg that could not be read through counts as runnable.
 func kegRunnable(fs rootFS, keg string) bool {
 	for _, d := range []string{"bin", "sbin", "libexec", "lib", "Frameworks"} {
-		if _, err := fs.stat(filepath.Join(keg, d)); err == nil && hasExecutable(fs, filepath.Join(keg, d)) {
+		_, err := fs.stat(filepath.Join(keg, d))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return true // could not be checked
+		}
+		if err == nil && hasExecutable(fs, filepath.Join(keg, d)) {
 			return true
 		}
 	}
@@ -2133,6 +2143,12 @@ func (h *hostReader) bundleExecutables(bundle string, b *binaryModules) {
 		}
 		seen++
 		if seen > bundleEntryLimit || read >= bundleExecutableLimit {
+			// the rest of the bundle is not looked at: said so
+			limit := fmt.Sprintf("%d files", bundleEntryLimit)
+			if read >= bundleExecutableLimit {
+				limit = fmt.Sprintf("%d executables", bundleExecutableLimit)
+			}
+			h.inv.NotRead = append(h.inv.NotRead, h.machinePath(bundle)+": executables past the first "+limit+" in the bundle")
 			return filepath.SkipAll
 		}
 		name := d.Name()

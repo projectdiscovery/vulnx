@@ -776,7 +776,9 @@ end
 `)
 	writeFile(t, root, cellar+"orphan/1.0/lib/liborphan.dylib", "")
 	writeFile(t, root, cellar+"orphan/1.0/.brew/orphan.rb", "class Orphan < Formula\n  head \"https://github.com/nobody/orphan.git\", branch: \"main\"\nend\n")
-	writeFile(t, root, cellar+"libomp/17.0.2/lib/libomp.dylib", "") // a slice of its repository: never joined
+	writeFile(t, root, cellar+"libomp/17.0.2/lib/libomp.dylib", "")      // a slice of its repository: never joined
+	writeFile(t, root, cellar+"tzdata/2026a/share/zoneinfo/UTC", "TZif") // data: not looked up by repository
+	writeFile(t, root, cellar+"tzdata/2026a/.brew/tzdata.rb", "class Tzdata < Formula\n  url \"https://github.com/eggert/tz/archive/2026a.tar.gz\"\nend\n")
 	writeFile(t, root, cellar+"libomp/17.0.2/.brew/libomp.rb", "class Libomp < Formula\n  url \"https://github.com/llvm/llvm-project/releases/x.tar.xz\"\nend\n")
 	h := newHostReader(root, "darwin")
 	h.homebrew()
@@ -789,6 +791,9 @@ end
 		"cpe:2.3:a:unicode:international_components_for_unicode:78.3:*:*:*:*:*:*:*")
 	if fmt.Sprint(inv.NotAssessed) != "[{libomp 17.0.2 homebrew } {orphan 1.0 homebrew }]" || len(inv.Pending) != 0 {
 		t.Errorf("not assessed: %v", inv.NotAssessed)
+	}
+	if fmt.Sprint(inv.DataOnly) != "[{tzdata 2026a homebrew }]" {
+		t.Errorf("data only: %v", inv.DataOnly)
 	}
 	if got := inv.FoundIn[inv.Entries[0]]; len(got) != 1 || got[0] != "unitext@78 (formula)" {
 		t.Errorf("found in %v", got)
@@ -1076,5 +1081,91 @@ func TestHomebrewNpm(t *testing.T) {
 	got := h.nodeFound(filepath.Join(root, "opt/homebrew/lib/node_modules"))
 	if len(got) != 2 || got[1].in != "node (formula)" || h.inv.Fixes["node (formula)"].Line() != "brew upgrade node" {
 		t.Errorf("%+v %+v", got, h.inv.Fixes)
+	}
+}
+
+// TestReadExecutableBackupNameFirst reads an executable reached first under a backup name (a tool.old link) when it
+// is reached later under its active name.
+func TestReadExecutableBackupNameFirst(t *testing.T) {
+	skipOnWindows(t)
+	root := t.TempDir()
+	copyTestBinary(t, root, "opt/tool/tool")
+	symlink(t, "../../../opt/tool/tool", filepath.Join(root, "usr/local/bin/tool.old"))
+	h := newHostReader(root, "linux")
+	var b binaryModules
+	h.readExecutable("tool.old", filepath.Join(root, "usr/local/bin/tool.old"), &b, false)
+	h.readExecutable("tool", filepath.Join(root, "opt/tool/tool"), &b, false)
+	if b.goBins != 1 || h.backups != 1 {
+		t.Errorf("go binaries %d, backups %d", b.goBins, h.backups)
+	}
+}
+
+// TestParseOSReleaseRepeatedKey reads a key assigned twice as its last assignment, as systemd and a shell do.
+func TestParseOSReleaseRepeatedKey(t *testing.T) {
+	id, version := parseOSRelease([]byte("ID=ubuntu\nVERSION_ID=11\nID=debian\nVERSION_ID=\"12\"\n"))
+	if id != "debian" || version != "12" {
+		t.Errorf("%s %s", id, version)
+	}
+}
+
+// TestKegRunnableUnreadable counts a keg whose directories could not be looked at as runnable, not as data.
+func TestKegRunnableUnreadable(t *testing.T) {
+	skipOnWindows(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory without permission")
+	}
+	root := t.TempDir()
+	keg := filepath.Join(root, "opt/homebrew/Cellar/x/1.0")
+	writeFile(t, root, "opt/homebrew/Cellar/x/1.0/bin/x", "")
+	if err := os.Chmod(keg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(keg, 0o755) })
+	if !kegRunnable(newHostReader(root, "darwin").fs, keg) {
+		t.Error("an unreadable keg read as data")
+	}
+	if kegRunnable(newHostReader(root, "darwin").fs, filepath.Join(root, "missing")) {
+		t.Error("a missing keg read as runnable")
+	}
+}
+
+// TestRecordMatchesQuotedPath reads RECORD as CSV: a quoted path holding a comma is one field.
+func TestRecordMatchesQuotedPath(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "a,b.py", "x = 1\n")
+	sum := sha256.Sum256([]byte("x = 1\n"))
+	writeFile(t, root, "a-1.0.dist-info/RECORD", `"a,b.py",sha256=`+base64.RawURLEncoding.EncodeToString(sum[:])+",6\n")
+	d := pyDist{name: "a", version: "1.0", info: filepath.Join(root, "a-1.0.dist-info")}
+	if got := recordMatches(rootFS{}, root, d); got != 1 {
+		t.Errorf("recordMatches %d", got)
+	}
+}
+
+// TestBundleExecutableLimit says when a bundle's walk stops at its executable limit, and not before.
+func TestBundleExecutableLimit(t *testing.T) {
+	skipOnWindows(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "Applications/Big.app/Contents/MacOS")
+	body := append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, bundleExecutableMin)...)
+	writeFile(t, root, "Applications/Big.app/Contents/MacOS/x0000", string(body))
+	walk := func() []string {
+		h := newHostReader(root, "darwin")
+		var b binaryModules
+		h.bundleExecutables(filepath.Join(root, "Applications/Big.app"), &b)
+		return h.inv.NotRead
+	}
+	for i := 1; i < bundleExecutableLimit; i++ {
+		if err := os.Link(filepath.Join(dir, "x0000"), filepath.Join(dir, fmt.Sprintf("x%04d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := walk(); len(got) != 0 {
+		t.Fatalf("a bundle at the limit: %q", got)
+	}
+	if err := os.Link(filepath.Join(dir, "x0000"), filepath.Join(dir, "x9999")); err != nil {
+		t.Fatal(err)
+	}
+	if got := walk(); len(got) != 1 || !strings.Contains(got[0], "/Applications/Big.app: executables past the first 400 executables") {
+		t.Errorf("not read %q", got)
 	}
 }
