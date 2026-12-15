@@ -499,6 +499,10 @@ func (w *folderWalk) file(path, rel string, d fs.DirEntry) {
 		dir, _ := filepath.Split(rel)
 		w.gradleDirs = append(w.gradleDirs, cmp.Or(strings.TrimSuffix(dir, "/"), "."))
 	}
+	if name == "bun.lockb" && !folderFileExists(w.root, filepath.Join(filepath.Dir(w.fsRel(path)), "bun.lock")) {
+		w.notRead(rel, errBunBinary)
+		return
+	}
 	if parse := parserFor(w.root, w.fsRel(path), name); parse != nil {
 		raw, err := fsread.ReadFile(path, fsread.MaxPackageDB)
 		if err == nil {
@@ -616,13 +620,14 @@ func within(root, p string) bool {
 
 var (
 	errLinkOut     = errors.New("a link out of the folder, not followed")
+	errBunBinary   = errors.New("bun's binary lockfile is not read; bun install --save-text-lockfile writes bun.lock, which is")
 	errLinkNowhere = errors.New("a link to nothing that exists")
 )
 
 // reads is whether the walk reads a file of this name (rel its path): a lockfile or manifest, an SBOM, an MCP
 // configuration, a wheel, a Dockerfile or a Compose file. Executables are not: a link to one is not followed.
 func reads(root, rel, name string) bool {
-	if name == "pom.xml" || parserFor(root, rel, name) != nil || strings.HasSuffix(strings.ToLower(name), ".whl") ||
+	if name == "pom.xml" || name == "bun.lockb" || parserFor(root, rel, name) != nil || strings.HasSuffix(strings.ToLower(name), ".whl") ||
 		dockerfileName(name) || composeName(name) || folderSBOM(name) || vulnxOutput(name) {
 		return true
 	}

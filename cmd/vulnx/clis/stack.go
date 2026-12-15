@@ -63,7 +63,7 @@ docker-compose.yml (each service's image is pulled and scanned), or a Dockerfile
 its RUN lines install). The file is uploaded to SecurityContext and scanned there. A CycloneDX or SPDX JSON SBOM is
 read here instead and its components checked as a list.
 
-Or a folder: its lockfiles and manifests (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml,
+Or a folder: its lockfiles and manifests (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock,
 requirements files (requirements*.txt, requirements/*.txt, pip-compile output, and the -r and -c files they name),
 Pipfile.lock, poetry.lock, uv.lock, pylock.toml, go.mod with go.work, Cargo.lock, Gemfile.lock, composer.lock,
 mix.lock, packages.lock.json, .csproj/.fsproj/.vbproj, gradle.lockfile, pom.xml) and JSON SBOMs are read here,

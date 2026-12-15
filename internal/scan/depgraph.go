@@ -92,7 +92,7 @@ func (c Component) Ref() string {
 func manifestEcosystem(source string) string {
 	name := path.Base(source)
 	switch name {
-	case "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml":
+	case "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock":
 		return "npm"
 	case "Pipfile.lock", "poetry.lock", "uv.lock":
 		return "pypi"

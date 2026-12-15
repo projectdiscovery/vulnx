@@ -103,6 +103,7 @@ var lockParsers = map[string]lockParser{
 	"npm-shrinkwrap.json": parseNPMLock,
 	"yarn.lock":           parseYarnLock,
 	"pnpm-lock.yaml":      parsePNPMLock,
+	"bun.lock":            parseBunLock,
 	"Pipfile.lock":        parsePipfileLock,
 	"poetry.lock":         parsePoetryLock,
 	"uv.lock":             parseUVLock,

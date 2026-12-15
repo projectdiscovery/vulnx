@@ -261,7 +261,7 @@ vulnx scan sbom.cdx.json --vex cyclonedx -o sbom.vex.cdx.json   # CycloneDX VEX
 ```
 **Scan a folder:** `vulnx scan <folder>` reads a project or any directory here, without uploading a file. It
 parses the lockfiles and manifests it finds (package-lock.json and npm-shrinkwrap.json, yarn.lock in both formats,
-pnpm-lock.yaml, requirements*.txt, Pipfile.lock, poetry.lock, uv.lock, go.mod with its replace directives,
+pnpm-lock.yaml, bun.lock, requirements*.txt, Pipfile.lock, poetry.lock, uv.lock, go.mod with its replace directives,
 Cargo.lock, Gemfile.lock, composer.lock) and JSON SBOMs; reads the packages installed under it (node_modules,
 site-packages, gem specifications), its Go and Rust programs, and the MCP servers its own configuration starts
 (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`). The walk stays inside the folder: links are not followed and
