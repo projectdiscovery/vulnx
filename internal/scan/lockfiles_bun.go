@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -118,9 +119,15 @@ const bunMaxKeyDepth = 256
 // bunLocalTarball is whether a descriptor's version is a tarball on disk, which bun 1.3 writes as the path given
 // (./foo.tgz) without file:.
 func bunLocalTarball(how string) bool {
-	return strings.HasPrefix(how, "./") || strings.HasPrefix(how, "../") || strings.HasPrefix(how, "/") ||
-		strings.HasPrefix(how, "~") || strings.HasSuffix(how, ".tgz") || strings.HasSuffix(how, ".tar.gz")
+	if strings.HasPrefix(how, "./") || strings.HasPrefix(how, "../") || strings.HasPrefix(how, "/") || strings.HasPrefix(how, "~") {
+		return true
+	}
+	// a bare file name (foo.tgz), not a registry version that ends so (1.2.3-build.tgz)
+	return (strings.HasSuffix(how, ".tgz") || strings.HasSuffix(how, ".tar.gz")) && !bunVersion.MatchString(how)
 }
+
+// bunVersion is a registry version: digits first, as semver has them.
+var bunVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+`)
 
 // parseBunLock reads bun.lock. Each package's dependency is found the way node finds it: in the package's own
 // node_modules first, then in each enclosing one, then at the top.

@@ -326,9 +326,17 @@ RUN --mount=type=cache,target="/tmp/my cache" <<EOF
 FROM not-an-image:4
 EOF
 FROM fedora:41
+COPY <<'123' /tmp/example
+  123
+FROM not-an-image:5
+123
+RUN cat <<-TABS
+		FROM not-an-image:6
+	TABS
+FROM rockylinux:9
 `
 	refs, _ := dockerfileImages([]byte(raw), nil)
-	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04", "fedora:41"}
+	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04", "fedora:41", "rockylinux:9"}
 	if !slices.Equal(refs, want) {
 		t.Errorf("refs %v, want %v", refs, want)
 	}

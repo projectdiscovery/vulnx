@@ -95,9 +95,10 @@ func TestBunBinaryLockNotRead(t *testing.T) {
 // TestBunLockLocalAndDeep: a local tarball (bun 1.3 writes its path without file:) is not checked, and a key nested
 // deeper than any node_modules is refused.
 func TestBunLockLocalAndDeep(t *testing.T) {
-	checkParsed(t, "bun.lock", `{"lockfileVersion": 1, "workspaces": {"": {"dependencies": {"foo": "./foo.tgz", "ms": "2.1.3"}}},
-		"packages": {"foo": ["foo@./foo.tgz", {}], "ms": ["ms@2.1.3", "", {}, "sha512-x"]}}`,
-		[]string{"pkg:npm/ms@2.1.3"}, []string{"foo@: a local path"}, nil)
+	checkParsed(t, "bun.lock", `{"lockfileVersion": 1, "workspaces": {"": {"dependencies": {"foo": "./foo.tgz", "bar": "bar.tgz", "ms": "2.1.3"}}},
+		"packages": {"foo": ["foo@./foo.tgz", {}], "bar": ["bar@bar.tgz", {}], "ms": ["ms@2.1.3", "", {}, "sha512-x"],
+			"pre": ["pre@1.2.3-build.tgz", "", {}, "sha512-y"]}}`,
+		[]string{"pkg:npm/ms@2.1.3", "pkg:npm/pre@1.2.3-build.tgz"}, []string{"bar@: a local path", "foo@: a local path"}, nil)
 	deep := strings.Repeat("a/", bunMaxKeyDepth+1) + "a"
 	if _, err := parseBunLock([]byte(`{"lockfileVersion": 1, "packages": {"` + deep + `": ["a@1.0.0", "", {}, "x"]}}`)); err == nil {
 		t.Error("a key nested deeper than any node_modules was read")

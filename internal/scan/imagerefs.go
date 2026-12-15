@@ -140,7 +140,7 @@ func heredocDelimiters(rest string) []string {
 			i += 2
 		case c == '<' && (i == 0 || rest[i-1] != '<'):
 			if m := dockerfileHeredoc.FindStringSubmatch(rest[i:]); m != nil {
-				out = append(out, m[3])
+				out = append(out, m[1]+m[3]) // "-" first for <<-: its body's lines may start with tabs
 				i += len(m[0]) - 1
 			}
 		}
@@ -156,13 +156,18 @@ func dockerfileLines(raw []byte) []string {
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), " \t\r")
 		if len(heredocs) > 0 {
-			if strings.TrimSpace(line) == heredocs[0] {
+			// the delimiter alone on its line, as written: only <<- lets tabs come before it
+			end, text := heredocs[0], strings.TrimSuffix(sc.Text(), "\r")
+			if tabs, ok := strings.CutPrefix(end, "-"); ok {
+				end, text = tabs, strings.TrimLeft(text, "\t")
+			}
+			if text == end {
 				heredocs = heredocs[1:]
 			}
 			continue
 		}
+		line := strings.TrimRight(sc.Text(), " \t\r")
 		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
