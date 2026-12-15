@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path"
 	"path/filepath"
@@ -44,11 +45,9 @@ func mavenTree(raw []byte, modules map[string]bool) (lockResult, error) {
 		return lockResult{}, err
 	}
 	r := lockResult{eco: "maven", graph: newGraph(true, true, ""), resolvedBy: "maven"}
-	var walk func(n mavenNode, parent string, depth int)
-	walk = func(n mavenNode, parent string, depth int) {
-		if depth > 64 {
-			return
-		}
+	// every level is read: the JSON decoder bounds the nesting, and a tree has no cycle
+	var walk func(n mavenNode, parent string)
+	walk = func(n mavenNode, parent string) {
 		for _, c := range n.Children {
 			key := c.GroupID + ":" + c.ArtifactID
 			var ref string
@@ -65,10 +64,10 @@ func mavenTree(raw []byte, modules map[string]bool) (lockResult, error) {
 			} else {
 				r.graph.edge(parent, ref)
 			}
-			walk(c, ref, depth+1)
+			walk(c, ref)
 		}
 	}
-	walk(root, "", 0)
+	walk(root, "")
 	return r, nil
 }
 
@@ -109,7 +108,7 @@ func (rv resolver) resolveMaven(rels []string, modules map[string]bool) (map[str
 	}
 	out := map[string]lockResult{}
 	var runs []Resolution
-	missing := map[string]string{}
+	warnings := map[string]map[string]string{}
 	mvn, toolErr := rv.tool("mvn")
 	for _, top := range buildRoots(dirs) {
 		run := Resolution{Tool: "maven", Path: top}
@@ -133,8 +132,21 @@ func (rv resolver) resolveMaven(rels []string, modules map[string]bool) (map[str
 			// phase runs. Not -q: its warnings name the dependencies whose POM is missing.
 			raw, err := rv.run(filepath.Join(copyDir, filepath.FromSlash(dir)), mvn, "-B", "-fae", mavenTreeGoal,
 				"-DoutputType=json", "-DoutputFile="+mavenTreeFile)
+			ms := rv.mavenTrees(copyDir, dir, rels, modules, out, &run)
+			// a run's warnings are said of the trees it wrote only: another build may name a repository that has the POM
+			missing := map[string]string{}
 			mavenWarnings(raw, missing)
-			manifests = append(manifests, rv.mavenTrees(copyDir, dir, rels, modules, out, &run)...)
+			for _, rel := range ms {
+				for _, e := range out[rel].entries {
+					if w, ok := missing[e]; ok {
+						if warnings[rel] == nil {
+							warnings[rel] = map[string]string{}
+						}
+						warnings[rel][e] = w
+					}
+				}
+			}
+			manifests = append(manifests, ms...)
 			if err != nil {
 				run.Err = err.Error()
 			}
@@ -161,22 +173,14 @@ func (rv resolver) resolveMaven(rels []string, modules map[string]bool) (map[str
 		}
 		removeCopy(cleanup, &runs[build], out, manifests)
 	}
-	warnings := map[string]map[string]string{}
-	for rel, r := range out {
-		for _, e := range r.entries {
-			if w, ok := missing[e]; ok {
-				if warnings[rel] == nil {
-					warnings[rel] = map[string]string{}
-				}
-				warnings[rel][e] = w
-			}
-		}
-	}
 	return out, runs, warnings
 }
 
-// under is whether the slashed relative directory dir is top or below it.
+// under is whether the slashed relative directory dir is top or below it: never one outside the folder ("../x").
 func under(dir, top string) bool {
+	if dir == ".." || strings.HasPrefix(dir, "../") {
+		return false
+	}
 	return top == "." || dir == top || strings.HasPrefix(dir, top+"/")
 }
 
@@ -194,8 +198,12 @@ func (rv resolver) mavenTrees(copyDir, dir string, rels []string, modules map[st
 			continue
 		}
 		raw, err := fsread.ReadFile(filepath.Join(copyDir, filepath.FromSlash(path.Dir(rel)), mavenTreeFile), fsread.MaxPackageDB)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue // a module the reactor did not build: its pom.xml is read as written
+		}
+		if err != nil {
+			run.NotResolved = append(run.NotResolved, rel+": its dependency tree could not be read: "+err.Error())
+			continue
 		}
 		raws[rel] = raw
 		var root mavenNode
@@ -205,11 +213,14 @@ func (rv resolver) mavenTrees(copyDir, dir string, rels []string, modules map[st
 	}
 	var manifests []string
 	for _, rel := range sortedKeys(raws) {
-		if r, err := mavenTree(raws[rel], reactor); err == nil {
-			out[rel] = r
-			manifests = append(manifests, rel)
-			run.Manifests++
+		r, err := mavenTree(raws[rel], reactor)
+		if err != nil {
+			run.NotResolved = append(run.NotResolved, rel+": its dependency tree could not be read: "+err.Error())
+			continue
 		}
+		out[rel] = r
+		manifests = append(manifests, rel)
+		run.Manifests++
 	}
 	return manifests
 }

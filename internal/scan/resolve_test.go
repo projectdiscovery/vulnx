@@ -2,6 +2,7 @@ package scan
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -106,6 +107,11 @@ func TestGradleReport(t *testing.T) {
 	}
 }
 
+// shellQuote is s as one shell word: a temporary path with a space (TMPDIR) stays one argument.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // fakeTool writes an executable shell script named name into dir.
 func fakeTool(t *testing.T, dir, name, script string) {
 	t.Helper()
@@ -135,13 +141,13 @@ func TestFolderResolve(t *testing.T) {
 	if err := os.WriteFile(report, []byte(gradleReportText), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fakeTool(t, bin, "mvn", `echo "mvn $PWD $*" >> `+log+`
-[ -f .mvn/extensions.xml ] && echo "extensions copied" >> `+log+`
-cp `+tree+` vulnx-tree.json
+	fakeTool(t, bin, "mvn", `echo "mvn $PWD $*" >> `+shellQuote(log)+`
+[ -f .mvn/extensions.xml ] && echo "extensions copied" >> `+shellQuote(log)+`
+cp `+shellQuote(tree)+` vulnx-tree.json
 `)
-	fakeTool(t, bin, "gradle", `echo "gradle $PWD $*" >> `+log+`
-[ -f gradlew ] && echo "wrapper copied" >> `+log+`
-case "$*" in *projects*) printf "Root project 'demo'\n+--- Project ':lib'\n" ;; *) cat `+report+` ;; esac
+	fakeTool(t, bin, "gradle", `echo "gradle $PWD $*" >> `+shellQuote(log)+`
+[ -f gradlew ] && echo "wrapper copied" >> `+shellQuote(log)+`
+case "$*" in *projects*) printf "Root project 'demo'\n+--- Project ':lib'\n" ;; *) cat `+shellQuote(report)+` ;; esac
 `)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	root := writeTree(t, map[string]string{
@@ -427,7 +433,7 @@ func TestResolveToolInsideLinkedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	pwned := filepath.Join(t.TempDir(), "PWNED")
-	fakeTool(t, filepath.Join(real, "proj", "bin"), "mvn", "touch "+pwned+"\n")
+	fakeTool(t, filepath.Join(real, "proj", "bin"), "mvn", "touch "+shellQuote(pwned)+"\n")
 	for _, c := range []struct{ root, path string }{
 		{filepath.Join(link, "proj"), filepath.Join(real, "proj", "bin")},
 		{filepath.Join(real, "proj"), filepath.Join(link, "proj", "bin")},
@@ -539,10 +545,10 @@ func TestGradleLayout(t *testing.T) {
 	bin, log := t.TempDir(), filepath.Join(t.TempDir(), "calls")
 	fakeTool(t, bin, "gradle", `here=$(pwd -P); name=$(basename "$here")
 init=""; prev=""; for a in "$@"; do [ "$prev" = --init-script ] && init=$a; prev=$a; done
-echo "gradle $name init=$init" >> `+log+`
-case "$init" in "$here"/*) echo "init script inside the copy" >> `+log+` ;; esac
+echo "gradle $name init=$init" >> `+shellQuote(log)+`
+case "$init" in "$here"/*) echo "init script inside the copy" >> `+shellQuote(log)+` ;; esac
 for f in src/main/resources/data.json version.txt gradle/libs.versions.toml buildSrc/src/main/groovy/X.groovy gradlew; do
-  [ -f "$f" ] && echo "copied $f" >> `+log+`
+  [ -f "$f" ] && echo "copied $f" >> `+shellQuote(log)+`
 done
 proj() { printf 'vulnx-project\t%s\t%s\t%s\t%s\n' "$here" "$1" "$2" "$2/build.gradle"; }
 case "$name:$*" in
@@ -653,5 +659,98 @@ esac
 	}
 	if d := inv.Deps["pkg:maven/org.yaml/snakeyaml@1.30"]; d == nil || !slices.Equal(d.Manifests, []string{"nested/build.gradle"}) {
 		t.Errorf("nested: %+v", d)
+	}
+}
+
+// TestGradleSubstitution reads a substitution row as what was selected: a project for a module, a module for a
+// project or another module, a version alone.
+func TestGradleSubstitution(t *testing.T) {
+	for text, want := range map[string]string{
+		"org.example:lib:1.0 -> project :lib":     "project :lib",
+		"project :lib -> org.example:other:2.0":   "org.example:other:2.0",
+		"org.example:lib:1.0 -> org.ex:fork:1.1":  "org.ex:fork:1.1",
+		"org.example:lib:1.0 -> 2.0 (*)":          "org.example:lib:2.0",
+		"org.example:lib -> 2.0":                  "org.example:lib:2.0",
+		"org.example:lib:{strictly 1.5} -> 1.5":   "org.example:lib:1.5",
+		"org.example:lib:{strictly 1.5}":          "org.example:lib:1.5",
+		"project :app":                            "project :app",
+		"org.example:lib:1.0 -> project :lib (*)": "project :lib",
+	} {
+		p, g, a, v, _, ok := gradleDependency(text)
+		got := g + ":" + a + ":" + v
+		if p != "" {
+			got = "project " + p
+		}
+		if !ok || got != want {
+			t.Errorf("%q: %q (ok %v), want %q", text, got, ok, want)
+		}
+	}
+	if under("../out", ".") || under("..", ".") || !under("a/b", ".") || !under("a/b", "a") {
+		t.Error("under: a directory outside the folder is under it")
+	}
+}
+
+// TestMavenRunScoping: Maven's missing-POM warning is said of the trees the run that printed it wrote, not of
+// another build's; a tree Maven wrote that cannot be read is named on its run.
+func TestMavenRunScoping(t *testing.T) {
+	skipOnWindows(t)
+	fakeHome(t)
+	bin := t.TempDir()
+	fakeTool(t, bin, "mvn", `case "$(basename "$PWD")" in
+x) echo "[WARNING] The POM for com.ex:dep:jar:1 is missing, no dependency information available" ;;
+z) echo '{"groupId":' > vulnx-tree.json; exit 0 ;;
+esac
+echo '{"groupId":"ex","artifactId":"m","version":"1","children":[{"groupId":"com.ex","artifactId":"dep","version":"1","type":"jar"}]}' > vulnx-tree.json
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	pom := `<project><groupId>ex</groupId><artifactId>m</artifactId><version>1</version></project>`
+	root := writeTree(t, map[string]string{"x/pom.xml": pom, "y/pom.xml": pom, "z/pom.xml": pom})
+	rv := resolver{ctx: t.Context(), root: root, timeout: time.Minute}
+	out, runs, warnings := rv.resolveMaven([]string{"x/pom.xml", "y/pom.xml", "z/pom.xml"}, nil)
+	if len(out) != 2 || len(warnings) != 1 || warnings["x/pom.xml"]["pkg:maven/com.ex/dep@1"] == "" {
+		t.Errorf("out %d, warnings %+v", len(out), warnings)
+	}
+	if len(runs) != 3 || len(runs[2].NotResolved) != 1 || !strings.HasPrefix(runs[2].NotResolved[0], "z/pom.xml: its dependency tree could not be read") {
+		t.Errorf("runs %+v", runs)
+	}
+}
+
+// TestGradleTimeoutQueued: a build queued when an earlier run timed out gets a run that says it did not run, and
+// an included build outside the folder is named, not run.
+func TestGradleTimeoutQueued(t *testing.T) {
+	skipOnWindows(t)
+	fakeHome(t)
+	bin := t.TempDir()
+	fakeTool(t, bin, "gradle", `here=$(pwd -P)
+case "$*" in
+*projects*) printf 'vulnx-project\t%s\t:\t%s\t%s\n' "$here" "$here" "$here/build.gradle"
+  printf 'vulnx-included\t%s\t%s\n' "$here" "$here/incl"; printf 'vulnx-included\t%s\t%s\n' "$here" "$here/../out" ;;
+*) exec /bin/sleep 30 ;;
+esac
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	root := writeTree(t, map[string]string{"settings.gradle": "includeBuild 'incl'\n", "build.gradle": "",
+		"incl/settings.gradle": "", "incl/build.gradle": ""})
+	rv := resolver{ctx: t.Context(), root: root, timeout: time.Second}
+	_, runs := rv.resolveGradle([]string{".", "incl"}, nil)
+	if len(runs) != 2 || runs[0].Path != "." || !strings.Contains(runs[0].Err, "timed out") ||
+		!slices.Contains(runs[0].NotResolved, "../out: an included build outside the build's directory: not resolved") ||
+		runs[1].Path != "incl" || !strings.HasPrefix(runs[1].Err, "not run: an earlier gradle run under . timed out") {
+		t.Errorf("runs %+v", runs)
+	}
+}
+
+// TestMavenTreeDeep reads every level of a deep tree: none is dropped.
+func TestMavenTreeDeep(t *testing.T) {
+	raw := `{"groupId":"g","artifactId":"root","version":"1","children":[]}`
+	for i := 99; i >= 0; i-- {
+		raw = fmt.Sprintf(`{"groupId":"g","artifactId":"a%d","version":"1","children":[%s]}`, i, raw)
+	}
+	r, err := mavenTree([]byte(`{"groupId":"p","artifactId":"p","version":"1","children":[`+raw+`]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.entries) != 101 || !slices.Contains(r.entries, "pkg:maven/g/root@1") {
+		t.Errorf("%d entries", len(r.entries))
 	}
 }

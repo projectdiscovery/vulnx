@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/projectdiscovery/vulnx/v2/internal/fsread"
 )
 
 // gradleConfigs are the configurations a project's graph is read from.
@@ -37,6 +39,7 @@ var (
 
 // gradleDependency reads one line of a dependencies report: an artifact (g:a:v, g:a:v -> v2, g:a -> v2,
 // g:a:{strictly v}), a project of the build (project :x), or nothing to record (a constraint, one not resolved).
+// A substitution (g:a:v -> project :x, project :x -> g:a:v, g:a:v -> g2:a2:v2) is what was selected.
 func gradleDependency(text string) (project, group, artifact, version string, failed, ok bool) {
 	text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), " (*)"))
 	if strings.HasSuffix(text, " (c)") || strings.HasSuffix(text, " (n)") {
@@ -45,11 +48,17 @@ func gradleDependency(text string) (project, group, artifact, version string, fa
 	if t, cut := strings.CutSuffix(text, " FAILED"); cut {
 		text, failed = t, true
 	}
-	if p, isProject := strings.CutPrefix(text, "project "); isProject {
+	coords, target, _ := strings.Cut(text, " -> ")
+	if strings.HasPrefix(target, "project ") || strings.Count(target, ":") >= 2 {
+		coords, target = target, "" // substituted: the project or the module selected
+		if !strings.HasPrefix(coords, "project ") {
+			coords, _, _ = strings.Cut(coords, " ")
+		}
+	}
+	if p, isProject := strings.CutPrefix(coords, "project "); isProject {
 		p, _, _ = strings.Cut(p, " ")
 		return p, "", "", "", false, true
 	}
-	coords, target, _ := strings.Cut(text, " -> ")
 	parts := strings.Split(coords, ":")
 	if len(parts) < 2 {
 		return "", "", "", "", false, false
@@ -59,11 +68,7 @@ func gradleDependency(text string) (project, group, artifact, version string, fa
 		version = parts[2]
 	}
 	if target != "" {
-		target, _, _ = strings.Cut(target, " ")
-		if t := strings.Split(target, ":"); len(t) >= 3 { // substituted by another module
-			group, artifact, target = t[0], t[1], t[2]
-		}
-		version = target
+		version, _, _ = strings.Cut(target, " ")
 	}
 	if m := gradleStrictly.FindStringSubmatch(version); m != nil {
 		version = m[1]
@@ -246,7 +251,9 @@ var gradleIncludeBuild = regexp.MustCompile(`includeBuild\s*\(?\s*["']([^"'$]+)[
 func gradleIncludes(src string) []string {
 	var out []string
 	for _, name := range []string{"settings.gradle", "settings.gradle.kts"} {
-		raw, err := os.ReadFile(filepath.Join(src, name))
+		// bounded, and a regular file only (a FIFO would block): one not read includes nothing, and the build's own
+		// run says what it then misses
+		raw, err := fsread.ReadFile(filepath.Join(src, name), fsread.MaxConfigFile)
 		if err != nil {
 			continue
 		}
@@ -462,7 +469,8 @@ func (rv resolver) resolveGradle(dirs []string, lockfiles map[string]bool) (map[
 				continue
 			}
 			if dir != top {
-				if timedOut || rv.ctx.Err() != nil {
+				if timedOut || rv.ctx.Err() != nil { // a queued build that does not run is listed, as one past the bound is
+					runs = append(runs, Resolution{Tool: "gradle", Path: dir, Err: "not run: an earlier gradle run under " + top + " timed out or was cancelled"})
 					continue
 				}
 				if nested++; nested > maxNestedRuns {
