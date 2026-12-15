@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestWriteNewFileOwnerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := st.Mode().Perm(); perm&0o077 != 0 {
+	if perm := st.Mode().Perm(); runtime.GOOS != "windows" && perm&0o077 != 0 { // Windows has no Unix permission bits
 		t.Errorf("mode %o", perm)
 	}
 	if err := writeNewFile(t.TempDir(), []byte("{}")); err == nil || !strings.Contains(err.Error(), "is a directory") {

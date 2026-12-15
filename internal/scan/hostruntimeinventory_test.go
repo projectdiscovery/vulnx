@@ -71,7 +71,9 @@ func TestEnrichRuntimeInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	// an executable only the runtime read is named by its path, never as running
-	if !strings.Contains(string(raw), one) || strings.Contains(string(raw), runtimeInventorySource) || !strings.Contains(string(raw), "example.org/shared") {
+	// as JSON spells it (Windows backslashes are escaped), and past a home folder the SBOM masks
+	tail, _ := json.Marshal(filepath.Join("one", "tool"))
+	if !strings.Contains(string(raw), strings.Trim(string(tail), `"`)) || strings.Contains(string(raw), runtimeInventorySource) || !strings.Contains(string(raw), "example.org/shared") {
 		t.Fatal("runtime path missing, running state leaked, or identifiers missing from shared inventory")
 	}
 	private, err := json.Marshal(inv)

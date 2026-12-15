@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -196,11 +197,14 @@ func TestSBOMOverLimitWarns(t *testing.T) {
 func TestRenderFolderOfflineHonest(t *testing.T) {
 	fakeHome(t)
 	dir := t.TempDir()
-	for rel, body := range map[string]string{
+	files := map[string]string{
 		"requirements.txt":      "django==3.2.0\nflask>=2\n",
 		"copy/requirements.txt": "django==3.2.0\nflask>=2\n",
-		"x\n  Not read       FAKE: injected/package-lock.json": "{not json",
-	} {
+	}
+	if runtime.GOOS != "windows" { // Windows refuses a newline or ':' in a file name
+		files["x\n  Not read       FAKE: injected/package-lock.json"] = "{not json"
+	}
+	for rel, body := range files {
 		path := filepath.Join(dir, rel)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
