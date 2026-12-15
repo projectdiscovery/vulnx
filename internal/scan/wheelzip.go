@@ -137,12 +137,14 @@ func zipDirectoryEnd(r io.ReaderAt, size int64) (count, dirSize, dirOff uint64, 
 	if _, err := r.ReadAt(buf, size-tail); err != nil && !errors.Is(err, io.EOF) {
 		return 0, 0, 0, err
 	}
+	// the last signature whose record and comment fit before the end, as archive/zip finds it: the same four bytes
+	// inside the archive's comment, followed by no record that fits, are passed over
 	i := len(buf)
 	for {
 		if i = bytes.LastIndex(buf[:i], []byte("PK\x05\x06")); i < 0 {
 			return 0, 0, 0, errWheelFormat
 		}
-		if i+22 <= len(buf) {
+		if i+22 <= len(buf) && i+22+int(le.Uint16(buf[i+20:])) <= len(buf) {
 			break
 		}
 	}

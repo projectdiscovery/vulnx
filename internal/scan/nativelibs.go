@@ -92,7 +92,7 @@ var (
 	xmlVersion  = regexp.MustCompile(`expat_(\d+\.\d+\.\d+)`)
 	curlVersion = regexp.MustCompile(`libcurl/(\d+\.\d+\.\d+)`)
 	archVersion = regexp.MustCompile(`libarchive (\d+\.\d+\.\d+)`)
-	bareVersion = regexp.MustCompile(`\x00(\d+\.\d+\.\d+)\x00`)
+	bareVersion = regexp.MustCompile(`\x00(\d+\.\d+\.\d+)`) // and a NUL after it (bareVersionIn)
 )
 
 // libRules are the libraries read, by the file name's stem: lib, the version, a wheel's hash and the extension
@@ -207,20 +207,37 @@ func libVersion(rule libRule, data []byte, fileVersion string) (version, how str
 		}
 	}
 	if rule.bare {
-		found := map[string]bool{}
-		for _, m := range bareVersion.FindAllSubmatch(data, -1) {
-			found[string(m[1])] = true
-		}
-		if len(found) == 1 {
-			for v := range found {
-				return v, "version string"
-			}
+		if v := bareVersionIn(data); v != "" {
+			return v, "version string"
 		}
 	}
 	if rule.fromFile && fileVersion != "" {
 		return fileVersion, "file name"
 	}
 	return "", ""
+}
+
+// bareVersionIn is the one NUL-delimited x.y.z string in data; "" when there is none or more than one. The search
+// resumes at each match's closing NUL, the next string's opening one, and stops at a second version.
+func bareVersionIn(data []byte) string {
+	found := ""
+	for off := 0; off < len(data); {
+		m := bareVersion.FindSubmatchIndex(data[off:])
+		if m == nil {
+			break
+		}
+		end := off + m[1]
+		if end < len(data) && data[end] == 0 {
+			switch v := string(data[off+m[2] : end]); {
+			case found == "":
+				found = v
+			case v != found:
+				return ""
+			}
+		}
+		off = end
+	}
+	return found
 }
 
 // nativeLib records a library, once per parent and version: a file without a version (libwebpmux beside libwebp,
@@ -281,18 +298,8 @@ func (w *folderWalk) readLib(file, parent string) {
 func (w *folderWalk) nativeTree(root string, parentOf func(file string) string) {
 	visited := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // what a package tree does not let us read holds no package of its own
-		}
-		if visited++; visited > maxNativeEntries {
-			w.notRead(w.rel(root), errTooMany)
-			return fs.SkipAll
-		}
-		if d.IsDir() {
-			if rel, _ := filepath.Rel(root, p); strings.Count(filepath.ToSlash(rel), "/") >= maxNativeDepth {
-				return fs.SkipDir
-			}
-			return nil
+		if skip, ret := w.nativeEntry(root, p, d, err, &visited); skip {
+			return ret
 		}
 		if !d.Type().IsRegular() {
 			return nil
@@ -310,6 +317,34 @@ func (w *folderWalk) nativeTree(root string, parentOf func(file string) string) 
 }
 
 var errTooMany = errors.New("more files than a bundled-library read visits")
+
+// nativeEntry is what a package tree's walk does with p before reading it, skip set when it goes no further: what
+// cannot be read, or lies deeper than maxNativeDepth, is a Not read line (the tree's root failing is the walk's
+// error), and a directory is entered.
+func (w *folderWalk) nativeEntry(root, p string, d fs.DirEntry, err error, visited *int) (skip bool, ret error) {
+	if err != nil {
+		if p == root {
+			return true, err
+		}
+		w.notRead(w.rel(p), err)
+		if d != nil && d.IsDir() {
+			return true, fs.SkipDir
+		}
+		return true, nil
+	}
+	if *visited++; *visited > maxNativeEntries {
+		w.notRead(w.rel(root), errTooMany)
+		return true, fs.SkipAll
+	}
+	if !d.IsDir() {
+		return false, nil
+	}
+	if rel, _ := filepath.Rel(root, p); strings.Count(filepath.ToSlash(rel), "/") >= maxNativeDepth {
+		w.notRead(w.rel(p), fmt.Errorf("deeper than %d directories", maxNativeDepth))
+		return true, fs.SkipDir
+	}
+	return true, nil
+}
 
 // sharpVersions reads sharp's versions.json: the version of every library compiled into its prebuilt libvips, in
 // @img/sharp-libvips-<platform> (sharp 0.33 and later) or sharp/vendor/<version>/<platform> before.
@@ -486,18 +521,8 @@ func (w *folderWalk) wheel(file, rel string) {
 func (w *folderWalk) vendoredWheels(root string) {
 	visited := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if visited++; visited > maxNativeEntries {
-			w.notRead(w.rel(root), errTooMany)
-			return fs.SkipAll
-		}
-		if d.IsDir() {
-			if rel, _ := filepath.Rel(root, p); strings.Count(filepath.ToSlash(rel), "/") >= maxNativeDepth {
-				return fs.SkipDir
-			}
-			return nil
+		if skip, ret := w.nativeEntry(root, p, d, err, &visited); skip {
+			return ret
 		}
 		if wheelFile(d.Name(), d) {
 			w.wheel(p, w.rel(p))

@@ -89,15 +89,26 @@ func TestOpenWheel(t *testing.T) {
 	if data, err := a.read(a.entries[1], maxNativeSize); err != nil || string(data) != "deflate 1.2.11 Copyright" {
 		t.Errorf("read %q, %v", data, err)
 	}
-	for name, raw := range map[string][]byte{
-		"shared":    craftedWheel(3, []byte("x"), true),
-		"entries":   zip64End(maxWheelEntries+1, 46),
-		"directory": zip64End(10, maxWheelDirectory+1),
-		"none":      []byte("not a zip"),
+	for name, c := range map[string]struct {
+		raw  []byte
+		want string
+	}{
+		"shared":    {craftedWheel(3, []byte("x"), true), "overlap"},
+		"entries":   {zip64End(maxWheelEntries+1, 46), fmt.Sprintf("%d files in one wheel, more than", maxWheelEntries+1)},
+		"directory": {zip64End(10, maxWheelDirectory+1), "MiB zip directory, more than"},
+		"none":      {[]byte("not a zip"), "not a zip"},
 	} {
-		if _, err := openWheel(bytes.NewReader(raw), int64(len(raw))); err == nil {
-			t.Errorf("%s: opened", name)
+		if _, err := openWheel(bytes.NewReader(c.raw), int64(len(c.raw))); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
+	}
+	// an archive comment holding the end record's signature: the real record before it is the one read
+	commented := craftedWheel(3, []byte("x"), false)
+	comment := []byte("PK\x05\x06 and some more text in the comment")
+	binary.LittleEndian.PutUint16(commented[len(commented)-2:], uint16(len(comment)))
+	commented = append(commented, comment...)
+	if a, err := openWheel(bytes.NewReader(commented), int64(len(commented))); err != nil || len(a.entries) != 3 {
+		t.Errorf("a wheel with a comment: %v", err)
 	}
 }
 

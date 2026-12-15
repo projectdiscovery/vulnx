@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -50,7 +51,10 @@ func TestLibVersion(t *testing.T) {
 		{"libjpeg.62.4.0.dylib", "nothing", "", ""}, // 62.4.0 is the soname, not libjpeg-turbo's release
 		{"libtiff.6.dylib", "LIBTIFF, Version 4.6.0\n", "4.6.0", "version string"},
 		{"libharfbuzz.0.dylib", "x\x008.5.0\x00y", "8.5.0", "version string"},
-		{"libharfbuzz.0.dylib", "x\x008.5.0\x00y\x001.6.43\x00", "", ""}, // two bare versions: neither is taken
+		{"libharfbuzz.0.dylib", "x\x008.5.0\x00y\x001.6.43\x00", "", ""},                           // two bare versions: neither is taken
+		{"libharfbuzz.0.dylib", "x\x008.5.0\x001.6.43\x00", "", ""},                                // adjacent ones too
+		{"libharfbuzz.0.dylib", "\x008.5.0\x008.5.0\x00y\x008.5.0\x00", "8.5.0", "version string"}, // one, repeated
+		{"libharfbuzz.0.dylib", "\x008.5.0.1\x00", "", ""},                                         // not x.y.z
 		{"libz.1.3.1.dylib", " deflate 1.3.1 Copyright 1995-2024 Jean-loup Gailly ", "1.3.1", "version string"},
 		{"libz.1.3.1.dylib", "stripped", "1.3.1", "file name"},
 		{"libopenjp2.2.5.2.dylib", "x\x002.5.2\x00", "2.5.2", "version string"},
@@ -130,15 +134,16 @@ func TestFolderNativeLibs(t *testing.T) {
 		{"pkg:pypi/pillow@10.3.0", "libpng"}: {Version: "1.6.43", How: "version string",
 			Path: "vendor/wheels/Pillow-10.3.0-cp312-cp312-manylinux_2_28_x86_64.whl!pillow.libs/libpng16-abcdef12.so.16.43.0"},
 	}
-	if len(inv.Bundled) != len(want) {
-		t.Errorf("bundled: %+v", inv.Bundled)
-	}
-	for _, l := range inv.Bundled {
+	for _, l := range inv.Bundled { // each expected library once
 		w, ok := want[[2]string{l.Parent, l.Name}]
 		w.Name, w.Parent = l.Name, l.Parent
 		if !ok || l != w {
 			t.Errorf("%+v\nwant %+v", l, w)
 		}
+		delete(want, [2]string{l.Parent, l.Name})
+	}
+	if len(want) > 0 {
+		t.Errorf("missing %+v from %+v", want, inv.Bundled)
 	}
 }
 
@@ -164,5 +169,40 @@ func TestFolderSharpVersionsChecked(t *testing.T) {
 	}
 	if why := folderNotRead(inv, dir+"lib/versions.json: 6 entries"); why == "" {
 		t.Errorf("not read %q", inv.NotRead)
+	}
+}
+
+// TestFolderNativeTreeNotRead: a package tree's directory that cannot be read, or lies deeper than a bundled-library
+// read goes, is a Not read line, and the libraries beside it are still read.
+func TestFolderNativeTreeNotRead(t *testing.T) {
+	skipOnWindows(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	fakeHome(t)
+	deep := "node_modules/x/" + strings.Repeat("d/", maxNativeDepth) + "libz.so.1.3.1"
+	root := writeTree(t, map[string]string{
+		"node_modules/x/package.json":         `{"name": "x", "version": "1.0.0"}`,
+		"node_modules/x/lib/libz.so.1.3.1":    "deflate 1.3.1 Copyright",
+		"node_modules/x/locked/libz.so.1.2.3": "deflate 1.2.3 Copyright",
+		deep:                                  "deflate 1.2.13 Copyright",
+	})
+	locked := filepath.Join(root, "node_modules", "x", "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if folderNotRead(inv, "node_modules/x/locked: ") == "" {
+		t.Errorf("no Not read line for the unreadable directory: %q", inv.NotRead)
+	}
+	if why := folderNotRead(inv, "node_modules/x/"+strings.Repeat("d/", maxNativeDepth-1)+"d: "); !strings.Contains(why, "deeper than") {
+		t.Errorf("no Not read line for the directory past the depth read: %q", inv.NotRead)
+	}
+	if len(inv.Bundled) != 1 || inv.Bundled[0].Version != "1.3.1" {
+		t.Errorf("bundled %+v", inv.Bundled)
 	}
 }
