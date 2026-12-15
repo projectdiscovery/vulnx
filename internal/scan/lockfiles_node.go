@@ -478,6 +478,7 @@ type berryEntry struct {
 // replaced. The files beside the lockfile say which entry it is.
 type berryMissing struct {
 	parent, name, spec string
+	parentName         string // the dependent's package name, for a resolutions key naming it (a/b)
 	own                bool
 }
 
@@ -566,7 +567,9 @@ func parseYarnBerry(raw []byte) (lockResult, error) {
 	var missing []berryMissing
 	for _, key := range keys {
 		e := lock[key]
-		parent := node[strings.TrimSpace(strings.Split(key, ",")[0])]
+		first := strings.TrimSpace(strings.Split(key, ",")[0])
+		parent := node[first]
+		parentName, _ := splitDescriptor(first)
 		for _, dep := range sortedKeys(e.deps) {
 			spec := e.deps[dep]
 			child, ok := node[dep+"@"+spec]
@@ -577,7 +580,7 @@ func parseYarnBerry(raw []byte) (lockResult, error) {
 				child, ok = byName[dep]
 			}
 			if !ok {
-				missing = append(missing, berryMissing{parent, dep, spec, own[key]})
+				missing = append(missing, berryMissing{parent, dep, spec, parentName, own[key]})
 				continue
 			}
 			link(parent, child, own[key])
@@ -593,9 +596,13 @@ func parseYarnBerry(raw []byte) (lockResult, error) {
 						specs = append(specs, rng)
 					}
 				}
-				for _, o := range resolutions[m.name] {
-					if o.from == "" || strings.TrimPrefix(o.from, "npm:") == strings.TrimPrefix(m.spec, "npm:") {
-						specs = append(specs, o.to)
+				// an override for this dependent (a/b) before one for any (b, **/b)
+				for _, general := range []bool{false, true} {
+					for _, o := range resolutions[m.name] {
+						if (o.parent == "") == general && (general || o.parent == m.parentName) &&
+							(o.from == "" || strings.TrimPrefix(o.from, "npm:") == strings.TrimPrefix(m.spec, "npm:")) {
+							specs = append(specs, o.to)
+						}
 					}
 				}
 				for _, s := range specs {
@@ -639,11 +646,12 @@ func yarnCatalogs(dir string) map[string]map[string]string {
 	return out
 }
 
-// yarnOverride is one entry of package.json's resolutions: the range it replaces ("" for every one) and what with.
-type yarnOverride struct{ from, to string }
+// yarnOverride is one entry of package.json's resolutions: the range it replaces ("" for every one), what with, and
+// the package whose dependency it overrides ("" for any).
+type yarnOverride struct{ from, to, parent string }
 
 // yarnResolutions is the resolutions of the package.json in dir, by the name of the package they override: a key
-// "a/b" or "**/b" overrides b where a depends on it, "b@npm:^1" only that range of b.
+// "a/b" overrides b where a depends on it, "b" or "**/b" wherever, "b@npm:^1" only that range of b.
 func yarnResolutions(dir string) map[string][]yarnOverride {
 	out := map[string][]yarnOverride{}
 	raw, err := readConfig(filepath.Join(dir, "package.json"))
@@ -657,16 +665,21 @@ func yarnResolutions(dir string) map[string][]yarnOverride {
 		return out
 	}
 	for _, key := range sortedKeys(pj.Resolutions) {
-		target := key
-		if i := strings.LastIndex(key, "/"); i >= 0 {
-			target = key[i+1:]
-			// a scoped name: the segment before is its scope
-			if j := strings.LastIndex(key[:i], "/"); strings.HasPrefix(key[j+1:i], "@") {
-				target = key[j+1:]
+		// the path's packages, a scoped name's scope joined to it: a/@s/b is a, @s/b
+		var path []string
+		for _, seg := range strings.Split(key, "/") {
+			if n := len(path); n > 0 && strings.HasPrefix(path[n-1], "@") && !strings.Contains(path[n-1], "/") {
+				path[n-1] += "/" + seg
+				continue
 			}
+			path = append(path, seg)
 		}
-		name, from := splitDescriptor(target)
-		out[name] = append(out[name], yarnOverride{from, pj.Resolutions[key]})
+		name, from := splitDescriptor(path[len(path)-1])
+		parent := ""
+		if len(path) > 1 && path[len(path)-2] != "**" {
+			parent, _ = splitDescriptor(path[len(path)-2]) // a@1/b: a, at any version
+		}
+		out[name] = append(out[name], yarnOverride{from, pj.Resolutions[key], parent})
 	}
 	return out
 }

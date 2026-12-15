@@ -644,3 +644,64 @@ packages:
 		})
 	}
 }
+
+// TestYarnBerryParentResolutions links a dependency a resolutions key a/b overrode to what that key names only
+// under a (a scoped a too); b or **/b overrides it under any other.
+func TestYarnBerryParentResolutions(t *testing.T) {
+	lock := `__metadata:
+  version: 8
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    x: "npm:1.0.0"
+    y: "npm:1.0.0"
+    "@s/z": "npm:1.0.0"
+    w: "npm:1.0.0"
+
+"x@npm:1.0.0":
+  version: 1.0.0
+  resolution: "x@npm:1.0.0"
+  dependencies:
+    b: "npm:^1"
+
+"y@npm:1.0.0":
+  version: 1.0.0
+  resolution: "y@npm:1.0.0"
+  dependencies:
+    b: "npm:^1"
+
+"@s/z@npm:1.0.0":
+  version: 1.0.0
+  resolution: "@s/z@npm:1.0.0"
+  dependencies:
+    b: "npm:^1"
+
+"w@npm:1.0.0":
+  version: 1.0.0
+  resolution: "w@npm:1.0.0"
+  dependencies:
+    b: "npm:^1"
+
+"b@npm:2.0.0":
+  version: 2.0.0
+  resolution: "b@npm:2.0.0"
+
+"b@npm:3.0.0":
+  version: 3.0.0
+  resolution: "b@npm:3.0.0"
+
+"b@npm:4.0.0":
+  version: 4.0.0
+  resolution: "b@npm:4.0.0"
+`
+	checkGraph(t, map[string]string{
+		"yarn.lock":    lock,
+		"package.json": `{"name": "app", "resolutions": {"**/b": "4.0.0", "x/b": "2.0.0", "y/b": "3.0.0", "@s/z/b": "3.0.0"}}`,
+	}, map[string]want{
+		"pkg:npm/b@2.0.0": {ScopeTransitive, []string{"pkg:npm/x@1.0.0"}, ""},
+		"pkg:npm/b@3.0.0": {ScopeTransitive, []string{"pkg:npm/y@1.0.0", "pkg:npm/%40s/z@1.0.0"}, ""},
+		"pkg:npm/b@4.0.0": {ScopeTransitive, []string{"pkg:npm/w@1.0.0"}, ""},
+	})
+}
