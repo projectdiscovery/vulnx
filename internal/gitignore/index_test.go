@@ -112,6 +112,9 @@ func TestIgnoreCase(t *testing.T) {
 		{"[core]\n\tignorecase = true\n", true},
 		{"[core]\n\tignoreCase = false\n", false},
 		{"[core]\n\tbare = false\n", false},
+		{"[core]\n\tignorecase\n", true},
+		{"[core]\n\tignorecase = true\n[core]\n\tignorecase = false\n", false}, // the last setting wins
+		{"[core]\n\tignorecase = false\n\tignorecase = yes\n", true},
 	} {
 		root := realTempDir(t)
 		write(t, root, map[string]string{".gitignore": "node_modules/\n", ".git/config": c.config})
@@ -120,5 +123,25 @@ func TestIgnoreCase(t *testing.T) {
 		if got := g.Ignored(filepath.Join(root, "Node_Modules"), true); got != c.want {
 			t.Errorf("%q: Node_Modules ignored %v, want %v", c.config, got, c.want)
 		}
+	}
+}
+
+// TestTrackedIgnoreCase: with core.ignorecase, a file the index tracks in one case is tracked in any other, as git
+// looks it up on a case-insensitive file system.
+func TestTrackedIgnoreCase(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	root := realTempDir(t)
+	write(t, root, map[string]string{".gitignore": "*.lock\n", "Vendor/x.lock": ""})
+	git(t, root, "init", "-q")
+	git(t, root, "config", "core.ignorecase", "true")
+	git(t, root, "add", "-f", ".gitignore", "Vendor/x.lock")
+	g := New(root)
+	g.Load(root)
+	if g.Ignored(filepath.Join(root, "vendor", "x.lock"), false) {
+		t.Error("vendor/x.lock, tracked as Vendor/x.lock, ignored")
+	}
+	if !g.Ignored(filepath.Join(root, "vendor", "y.lock"), false) {
+		t.Error("vendor/y.lock, untracked, not ignored")
 	}
 }

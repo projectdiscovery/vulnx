@@ -169,6 +169,14 @@ func New(root string) *Rules {
 			hashLen = 32
 		}
 		g.top, g.tracked = filepath.ToSlash(top), readIndex(filepath.Join(gitDir, "index"), hashLen)
+		if g.foldCase && g.tracked != nil { // isTracked looks paths up in lower case
+			g.top = strings.ToLower(g.top)
+			folded := make(map[string]bool, len(g.tracked))
+			for name := range g.tracked {
+				folded[strings.ToLower(name)] = true
+			}
+			g.tracked = folded
+		}
 	}
 	if global := globalExcludesFile(); global != "" {
 		if raw, err := fsread.ReadFile(global, fsread.MaxConfigFile); err == nil {
@@ -224,8 +232,12 @@ func (g *Rules) Ignored(abs string, isDir bool) bool {
 	return excluded
 }
 
-// isTracked is whether the index tracks a file, or a file below a directory.
+// isTracked is whether the index tracks a file, or a file below a directory; with core.ignorecase in any case, as
+// git looks it up there (the index's Vendor/x.lock is the file vendor/x.lock on disk).
 func (g *Rules) isTracked(p string) bool {
+	if g.foldCase {
+		p = strings.ToLower(p)
+	}
 	rel, ok := strings.CutPrefix(p, g.top+"/")
 	return ok && g.tracked[rel]
 }
@@ -334,10 +346,19 @@ func globalExcludesFile() string {
 var gitConfigSHA256 = regexp.MustCompile(`(?im)^\s*objectformat\s*=\s*"?sha256"?\s*$`)
 
 // gitConfigTrue is whether a git config file sets a boolean key in a section: key = true, yes, on or 1, or the key
-// alone.
+// alone. As in git, the key's last setting wins: a later key = false undoes an earlier true.
 func gitConfigTrue(raw []byte, section, key string) bool {
-	re := regexp.MustCompile(`(?im)^\s*` + regexp.QuoteMeta(key) + `\s*(?:=\s*"?(?:true|yes|on|1)"?)?\s*(?:[#;].*)?$`)
-	return re.Match(gitConfigSection(raw, section))
+	re := regexp.MustCompile(`(?im)^\s*` + regexp.QuoteMeta(key) + `\s*(?:=\s*"?([^"#;]*?)"?)?\s*(?:[#;].*)?$`)
+	set := re.FindAllSubmatch(gitConfigSection(raw, section), -1)
+	if len(set) == 0 {
+		return false
+	}
+	value := set[len(set)-1][1] // nil for the key alone, which is true
+	switch strings.ToLower(string(value)) {
+	case "true", "yes", "on", "1":
+		return true
+	}
+	return value == nil
 }
 
 // gitConfigSection is the text of a git config file's sections of one name ([core]).
