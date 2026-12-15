@@ -320,7 +320,7 @@ func pypiName(name string) string {
 
 var (
 	manifestTable = regexp.MustCompile(`^\s*\[+\s*([^\]]+?)\s*\]+\s*(?:#.*)?$`)
-	tomlAnyKey    = regexp.MustCompile(`^\s*"?([A-Za-z0-9_.-]+)"?\s*=\s*(.*)$`)
+	tomlAnyKey    = regexp.MustCompile(`^\s*["']?([A-Za-z0-9_.-]+)["']?\s*=\s*(.*)$`) // bare, "basic" or 'literal'
 	tomlStringLit = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"|'([^']*)'`)
 )
 
@@ -386,11 +386,23 @@ func tomlCode(line string) (string, int) {
 	return line, open
 }
 
-// tomlStrings is every string literal in a raw TOML value.
+// tomlStrings is every string literal in a raw TOML value outside its inline tables: a dependency group's
+// {include-group = "lint"} names another group (read anyway), not a package.
 func tomlStrings(value string) []string {
 	var out []string
-	for _, m := range tomlStringLit.FindAllStringSubmatch(value, -1) {
-		out = append(out, m[1]+m[2])
+	depth, last := 0, 0
+	for _, m := range tomlStringLit.FindAllStringSubmatchIndex(value, -1) {
+		between := value[last:m[0]]
+		depth += strings.Count(between, "{") - strings.Count(between, "}")
+		last = m[1]
+		if depth > 0 {
+			continue
+		}
+		if m[2] >= 0 {
+			out = append(out, value[m[2]:m[3]])
+		} else {
+			out = append(out, value[m[4]:m[5]])
+		}
 	}
 	return out
 }

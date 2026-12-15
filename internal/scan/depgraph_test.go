@@ -397,3 +397,26 @@ func TestGraphKeepsWhatIsChecked(t *testing.T) {
 		}
 	}
 }
+
+// TestPyprojectRootsKeys reads a literal-quoted key as a dependency, and a dependency group's include-group as
+// the group it names, not a package.
+func TestPyprojectRootsKeys(t *testing.T) {
+	keys, err := pyprojectRoots([]byte(`[tool.poetry.dependencies]
+python = "^3.11"
+'literal-pkg' = "^1"
+"basic-pkg" = "^2"
+
+[dependency-groups]
+lint = ["ruff>=0.4"]
+dev = ["pytest", {include-group = "lint"}]
+
+[project.optional-dependencies]
+extra = ["rich", { include-group = 'nope' }]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"basic-pkg", "literal-pkg", "pytest", "rich", "ruff"}; !slices.Equal(keys, want) {
+		t.Errorf("roots %q, want %q", keys, want)
+	}
+}
