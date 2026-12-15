@@ -197,9 +197,10 @@ func parseNPMLock(raw []byte) (lockResult, error) {
 	patterns, declared := npmWorkspaces(root.Workspaces) // npm 7 and later copy them into the project's entry
 	linkName := map[string]string{}                      // a link's target -> the name it is installed under
 	for _, key := range keys {
-		if p := lock.Packages[key]; p.Link && p.Resolved != "" {
+		i := strings.LastIndex(key, "node_modules/")
+		if p := lock.Packages[key]; p.Link && p.Resolved != "" && i >= 0 { // npm writes a link only in a node_modules
 			if _, ok := linkName[p.Resolved]; !ok {
-				linkName[p.Resolved] = key[strings.LastIndex(key, "node_modules/")+len("node_modules/"):]
+				linkName[p.Resolved] = key[i+len("node_modules/"):]
 			}
 		}
 	}
@@ -1079,11 +1080,12 @@ func linkVersions(dir string, r *lockResult, links map[string]string) {
 		if !ok || k.Version != "" {
 			continue
 		}
-		real, ok := realInside(dir, filepath.Join(dir, filepath.FromSlash(at)))
+		// the package.json itself may be a symlink out of the project
+		manifest, ok := realInside(dir, filepath.Join(dir, filepath.FromSlash(at), "package.json"))
 		if !ok {
 			continue
 		}
-		raw, err := readConfig(filepath.Join(real, "package.json"))
+		raw, err := readConfig(manifest)
 		var pj struct {
 			Version string `json:"version"`
 		}
@@ -1142,7 +1144,7 @@ const maxWorkspaceMembers = 5000
 
 // workspaceRoots is what the workspace members of the package.json raw (in dir) ask for, as packageJSONRoots: a
 // yarn classic or npm lockfile records no importers, so a dependency only a member asks for is direct by its
-// package.json. A member outside dir (by a symlink) is not read.
+// package.json. A member or its package.json outside dir (by a symlink) is not read.
 func workspaceRoots(dir string, raw []byte) []string {
 	var pj struct {
 		Workspaces json.RawMessage `json:"workspaces"`
@@ -1159,7 +1161,11 @@ func workspaceRoots(dir string, raw []byte) []string {
 			continue
 		}
 		seen[real] = true
-		if raw, err := readConfig(filepath.Join(real, "package.json")); err == nil {
+		manifest, ok := realInside(dir, filepath.Join(real, "package.json")) // a symlink out of the project is not read
+		if !ok {
+			continue
+		}
+		if raw, err := readConfig(manifest); err == nil {
 			if k, err := packageJSONRoots(raw); err == nil {
 				keys = append(keys, k...)
 			}

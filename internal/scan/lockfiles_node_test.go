@@ -544,3 +544,43 @@ func TestNPMLockLinks(t *testing.T) {
 		[]string{"pkg:npm/x@1.0.0"}, nil,
 		[]string{"o@1.0.0: a link to a local package", "pkg-a@: a workspace member of this project"})
 }
+
+// TestNPMLockLinkOutsideNodeModules reads a link npm would not write (its key in no node_modules) without failing.
+func TestNPMLockLinkOutsideNodeModules(t *testing.T) {
+	checkParsed(t, "package-lock.json", `{"lockfileVersion": 3, "packages": {
+		"": {"dependencies": {"x": "^1"}},
+		"lnk": {"resolved": "a", "link": true},
+		"node_modules/x": {"version": "1.0.0"}}}`,
+		[]string{"pkg:npm/x@1.0.0"}, nil, []string{"lnk@: a link to a local package"})
+}
+
+// TestManifestSymlinkStaysInside reads no workspace member's or linked package's package.json that is a symlink out
+// of the project.
+func TestManifestSymlinkStaysInside(t *testing.T) {
+	fakeHome(t)
+	outside := writeTree(t, map[string]string{"package.json": `{"version": "9.9.9", "dependencies": {"orphan": "^1"}}`})
+	root := writeTree(t, map[string]string{
+		"yarn.lock":    "# yarn lockfile v1\n\norphan@^1:\n  version \"1.0.0\"\n\nlodash@^4:\n  version \"4.17.21\"\n",
+		"package.json": `{"workspaces": ["packages/*"], "dependencies": {"lodash": "^4"}}`,
+		"pnpm/pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      d:\n        specifier: workspace:*\n" +
+			"        version: link:d\npackages: {}\n",
+	})
+	for _, d := range []string{"packages/m", "pnpm/d"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "package.json"), filepath.Join(root, d, "package.json")); err != nil {
+			t.Skip(err)
+		}
+	}
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := inv.Deps["pkg:npm/orphan@1.0.0"]; d == nil || d.Scope != ScopeTransitive {
+		t.Errorf("orphan: %+v", d)
+	}
+	if inv.Deps["vulnx:npm/d@9.9.9"] != nil || inv.Deps["vulnx:npm/d@"] == nil {
+		t.Errorf("the link has the outside package.json's version (have %v)", depKeys(inv))
+	}
+}
