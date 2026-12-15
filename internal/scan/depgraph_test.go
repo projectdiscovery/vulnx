@@ -390,9 +390,21 @@ func TestGraphKeepsWhatIsChecked(t *testing.T) {
 		if r.graph == nil {
 			t.Errorf("%s: no graph", f)
 		}
+		// an entry is a purl, a kept component a name and version: compare them as name@version
+		checked := map[string]bool{}
+		for _, e := range r.entries {
+			ns, name, version := purlParts(e)
+			if ns != "" {
+				name = ns + "/" + name
+			}
+			checked[name+"@"+version] = true
+		}
+		if len(checked) == 0 {
+			t.Errorf("%s: nothing checked", f)
+		}
 		for _, k := range r.kept {
-			if slices.Contains(r.entries, k.Name) {
-				t.Errorf("%s: %s both checked and kept", f, k.Name)
+			if checked[k.Name+"@"+k.Version] {
+				t.Errorf("%s: %s@%s both checked and kept", f, k.Name, k.Version)
 			}
 		}
 	}
