@@ -409,6 +409,62 @@ commit-id = 'bbb222'
 	}
 }
 
+// TestPylockSelectorCommitAndPath: a dependency naming a commit links only the checkout at that commit, and two
+// directories of one name without a version stay two, each named by its path.
+func TestPylockSelectorCommitAndPath(t *testing.T) {
+	raw := `lock-version = '1.0'
+created-by = 'test'
+
+[[packages]]
+name = 'app'
+version = '1.0.0'
+dependencies = [{name = 'lib', vcs = {url = 'https://example.org/lib.git', commit-id = 'bbb222'}}, {name = 'local', directory = {path = 'libs/b'}}]
+
+[[packages]]
+name = 'lib'
+vcs = {type = 'git', url = 'https://example.org/lib.git', commit-id = 'aaa111'}
+
+[[packages]]
+name = 'lib'
+vcs = {type = 'git', url = 'https://example.org/lib.git', commit-id = 'bbb222'}
+
+[[packages]]
+name = 'local'
+directory = {path = 'libs/a'}
+
+[[packages]]
+name = 'local'
+archive = {url = 'https://user:secret@example.org/local.tar.gz?token=x'}
+
+[[packages]]
+name = 'local'
+directory = {path = 'libs/b'}
+`
+	r, err := parsePylock([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range r.skipped {
+		got = append(got, c.Name+"@"+c.Version)
+	}
+	slices.Sort(got)
+	want := []string{"lib@aaa111", "lib@bbb222", "local@https://example.org/local.tar.gz", "local@libs/a", "local@libs/b"}
+	if !slices.Equal(got, want) {
+		t.Errorf("not checked %q, want %q", got, want)
+	}
+	app := []string{"pkg:pypi/app@1.0.0"}
+	for ref, parents := range map[string][]string{
+		componentRef("pypi", "lib", "aaa111"): nil, componentRef("pypi", "lib", "bbb222"): app,
+		componentRef("pypi", "local", "libs/a"): nil, componentRef("pypi", "local", "libs/b"): app,
+		componentRef("pypi", "local", "https://example.org/local.tar.gz"): nil,
+	} {
+		if p := r.graph.parents[ref]; !slices.Equal(p, parents) {
+			t.Errorf("%s: parents %q, want %q", ref, p, parents)
+		}
+	}
+}
+
 // TestPylockLiteralDependencyFields: a dependency's name, version and index in TOML literal strings ('...') link it
 // as basic strings do, in both the table and the inline form.
 func TestPylockLiteralDependencyFields(t *testing.T) {

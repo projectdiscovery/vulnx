@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -68,6 +69,16 @@ func pylockDepField(dep, key string) string {
 		return pylockString(m[1])
 	}
 	return ""
+}
+
+// pylockWhere is a directory's path or an archive's URL as an entry's name for it: a URL without its credentials,
+// query or fragment.
+func pylockWhere(where string) string {
+	if u, err := url.Parse(where); err == nil && u.Host != "" {
+		u.User, u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = nil, "", "", "", false
+		return u.String()
+	}
+	return where
 }
 
 // pylockPackage is what parsePylock reads of a [[packages]] table.
@@ -177,17 +188,28 @@ func parsePylock(raw []byte) (lockResult, error) {
 	linked := false
 	byName := map[string][]int{}
 	nodes := make([]string, len(pkgs))
+	// names that several entries from a source and without a version share: each is named by its commit, else its
+	// path or URL, so they stay apart
+	unversioned := map[string]int{}
+	for _, p := range pkgs {
+		if p.source != "" && p.version == "" {
+			unversioned[pypiName(p.name)]++
+		}
+	}
 	for i, p := range pkgs {
+		version := p.version
+		if version == "" && unversioned[pypiName(p.name)] > 1 {
+			version = cmp.Or(p.commit, pylockWhere(p.where))
+		}
 		switch {
 		case p.name == "":
 			continue
-		// a checkout with no version is named by its commit, so two checkouts of one name stay two
 		case p.source == "vcs" && (p.vcsType == "git" || p.vcsType == ""):
-			nodes[i] = r.skip(p.name, cmp.Or(p.version, p.commit), "a git dependency")
+			nodes[i] = r.skip(p.name, version, "a git dependency")
 		case p.source == "vcs":
-			nodes[i] = r.skip(p.name, cmp.Or(p.version, p.commit), "a "+p.vcsType+" checkout")
+			nodes[i] = r.skip(p.name, version, "a "+p.vcsType+" checkout")
 		case p.source != "":
-			nodes[i] = r.skip(p.name, p.version, "a URL or local path")
+			nodes[i] = r.skip(p.name, version, "a URL or local path")
 		case p.version == "":
 			nodes[i] = r.skip(p.name, "", "no version pinned")
 		default:
@@ -209,14 +231,16 @@ func parsePylock(raw []byte) (lockResult, error) {
 				continue
 			}
 			version, index := pylockDepField(dep, "version"), pylockDepField(dep, "index")
-			source, where := "", ""
+			source, where, commit := "", "", ""
 			if m := pylockDepSource.FindStringSubmatch(dep); m != nil {
-				// vcs, directory or archive: only an entry from that source, at that url or path
+				// vcs, directory or archive: only an entry from that source, at that url or path, at that commit
 				source, where = m[1], cmp.Or(pylockDepField(whole[k], "url"), pylockDepField(whole[k], "path"))
+				commit = pylockDepField(whole[k], "commit-id")
 			}
 			for _, j := range byName[pypiName(name)] {
 				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) &&
-					(source == "" || pkgs[j].source == source) && (where == "" || pkgs[j].where == where) {
+					(source == "" || pkgs[j].source == source) && (where == "" || pkgs[j].where == where) &&
+					(commit == "" || pkgs[j].commit == commit) {
 					r.graph.edge(nodes[i], nodes[j])
 				}
 			}
