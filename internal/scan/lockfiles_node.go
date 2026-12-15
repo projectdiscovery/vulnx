@@ -770,7 +770,9 @@ type pnpmPackage struct {
 	keyName, keyVersion string
 	name, version       string
 	tarball, kind, repo string // its resolution's
-	deps                map[string]string
+	// what it depends on: one map per entry or snapshot of it (pnpm writes one per peer context, react@17 and
+	// react@18, each with its own dependencies)
+	deps []map[string]string
 }
 
 // pnpmImporter is what one project of the workspace asks for: its dependencies, and pnpm's own (the package
@@ -842,7 +844,8 @@ func readPNPMDoc(n *yaml.Node) *pnpmDoc {
 		if !ok {
 			return
 		}
-		p := &pnpmPackage{keyName: keyName, keyVersion: keyVersion, deps: map[string]string{}}
+		p := &pnpmPackage{keyName: keyName, keyVersion: keyVersion}
+		deps := map[string]string{}
 		yamlEach(v, func(k string, v *yaml.Node) {
 			switch k {
 			case "name":
@@ -850,7 +853,7 @@ func readPNPMDoc(n *yaml.Node) *pnpmDoc {
 			case "version":
 				p.version = yamlString(v)
 			case "dependencies", "optionalDependencies":
-				pnpmRefs(v, p.deps)
+				pnpmRefs(v, deps)
 			case "resolution":
 				yamlEach(v, func(k string, v *yaml.Node) {
 					switch k {
@@ -865,9 +868,12 @@ func readPNPMDoc(n *yaml.Node) *pnpmDoc {
 			}
 		})
 		k := pnpmKey(key)
-		if _, seen := d.packages[k]; !seen {
+		if seen := d.packages[k]; seen != nil { // another peer context of it (before v9): its dependencies too
+			p.deps = seen.deps
+		} else {
 			d.keys = append(d.keys, k)
 		}
+		p.deps = append(p.deps, deps)
 		d.packages[k] = p
 		d.byNameVersion[keyName+"@"+keyVersion] = k
 	})
@@ -877,11 +883,13 @@ func readPNPMDoc(n *yaml.Node) *pnpmDoc {
 		if p == nil {
 			return
 		}
+		deps := map[string]string{} // this snapshot's, apart from its other peer contexts'
 		yamlEach(v, func(k string, v *yaml.Node) {
 			if k == "dependencies" || k == "optionalDependencies" {
-				pnpmRefs(v, p.deps)
+				pnpmRefs(v, deps)
 			}
 		})
+		p.deps = append(p.deps, deps)
 	})
 	return d
 }
@@ -920,7 +928,9 @@ func (d *pnpmDoc) reach(roots []map[string]string) map[string]bool {
 	for len(queue) > 0 {
 		k := queue[0]
 		queue = queue[1:]
-		push(d.packages[k].deps)
+		for _, m := range d.packages[k].deps {
+			push(m)
+		}
 	}
 	return seen
 }
@@ -1059,9 +1069,10 @@ func parsePNPMLock(raw []byte) (lockResult, error) {
 			}
 		}
 		for _, k := range d.keys {
-			deps := d.packages[k].deps
-			for _, name := range sortedKeys(deps) {
-				r.graph.edge(nodeOf[i][k], child("", name, deps[name]))
+			for _, deps := range d.packages[k].deps {
+				for _, name := range sortedKeys(deps) {
+					r.graph.edge(nodeOf[i][k], child("", name, deps[name]))
+				}
 			}
 		}
 	}

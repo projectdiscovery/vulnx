@@ -584,3 +584,63 @@ func TestManifestSymlinkStaysInside(t *testing.T) {
 		t.Errorf("the link has the outside package.json's version (have %v)", depKeys(inv))
 	}
 }
+
+// TestPNPMPeerContexts keeps the dependencies of each peer context of a package (a snapshot each from v9, a
+// package entry each in v6): one does not replace another's.
+func TestPNPMPeerContexts(t *testing.T) {
+	fakeHome(t)
+	for name, lock := range map[string]string{
+		"v9": `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a: {specifier: ^1, version: 1.0.0(react@17.0.2)}
+      b: {specifier: ^1, version: 1.0.0(react@18.2.0)}
+packages:
+  a@1.0.0: {resolution: {integrity: sha512-a}}
+  b@1.0.0: {resolution: {integrity: sha512-b}}
+  ui@1.0.0: {resolution: {integrity: sha512-u}}
+  react@17.0.2: {resolution: {integrity: sha512-r}}
+  react@18.2.0: {resolution: {integrity: sha512-s}}
+snapshots:
+  a@1.0.0(react@17.0.2):
+    dependencies: {ui: 1.0.0(react@17.0.2)}
+  b@1.0.0(react@18.2.0):
+    dependencies: {ui: 1.0.0(react@18.2.0)}
+  ui@1.0.0(react@17.0.2):
+    dependencies: {react: 17.0.2}
+  ui@1.0.0(react@18.2.0):
+    dependencies: {react: 18.2.0}
+  react@17.0.2: {}
+  react@18.2.0: {}
+`,
+		"v6": `lockfileVersion: '6.0'
+dependencies:
+  a: {specifier: ^1, version: 1.0.0(react@17.0.2)}
+  b: {specifier: ^1, version: 1.0.0(react@18.2.0)}
+packages:
+  /a@1.0.0(react@17.0.2):
+    resolution: {integrity: sha512-a}
+    dependencies: {ui: 1.0.0(react@17.0.2)}
+  /b@1.0.0(react@18.2.0):
+    resolution: {integrity: sha512-b}
+    dependencies: {ui: 1.0.0(react@18.2.0)}
+  /ui@1.0.0(react@17.0.2):
+    resolution: {integrity: sha512-u}
+    dependencies: {react: 17.0.2}
+  /ui@1.0.0(react@18.2.0):
+    resolution: {integrity: sha512-u}
+    dependencies: {react: 18.2.0}
+  /react@17.0.2: {resolution: {integrity: sha512-r}}
+  /react@18.2.0: {resolution: {integrity: sha512-s}}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkGraph(t, map[string]string{"pnpm-lock.yaml": lock}, map[string]want{
+				"pkg:npm/ui@1.0.0":     {ScopeTransitive, []string{"pkg:npm/a@1.0.0", "pkg:npm/b@1.0.0"}, ""},
+				"pkg:npm/react@17.0.2": {ScopeTransitive, []string{"pkg:npm/ui@1.0.0"}, ""},
+				"pkg:npm/react@18.2.0": {ScopeTransitive, []string{"pkg:npm/ui@1.0.0"}, ""},
+			})
+		})
+	}
+}
