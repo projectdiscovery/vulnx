@@ -50,6 +50,9 @@ var pylockDepFieldValue = map[string]*regexp.Regexp{
 	"index":   pylockDepKey("index"),
 }
 
+// pylockDepSource is a dependency's source selector key (vcs = {...}), which names the entry by where it comes from.
+var pylockDepSource = regexp.MustCompile(`(?:^|[\s{,])(vcs|directory|archive)\s*=`)
+
 func pylockDepKey(key string) *regexp.Regexp {
 	return regexp.MustCompile(`(?:^|[\s{,])` + key + `\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')`)
 }
@@ -190,8 +193,13 @@ func parsePylock(raw []byte) (lockResult, error) {
 				continue
 			}
 			version, index := pylockDepField(dep, "version"), pylockDepField(dep, "index")
+			source := ""
+			if m := pylockDepSource.FindStringSubmatch(dep); m != nil {
+				source = m[1] // vcs, directory or archive: only an entry from that kind of source
+			}
 			for _, j := range byName[pypiName(name)] {
-				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) {
+				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) &&
+					(source == "" || pkgs[j].source == source) {
 					r.graph.edge(nodes[i], nodes[j])
 				}
 			}

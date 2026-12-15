@@ -257,6 +257,39 @@ func TestFolderComposeBuildNotRead(t *testing.T) {
 	}
 }
 
+// TestFolderComposeBuildNotReadWhy: a Compose build's Dockerfile that is a link to nothing does not exist (it is
+// not outside the folder), and one that cannot be looked at is said with why.
+func TestFolderComposeBuildNotReadWhy(t *testing.T) {
+	skipOnWindows(t)
+	fakeHome(t)
+	root := writeTree(t, map[string]string{
+		"compose.yaml": "services:\n  gone:\n    build:\n      context: .\n      dockerfile: dangling.txt\n" +
+			"  shut:\n    build:\n      context: locked\n      dockerfile: custom.txt\n",
+		"locked/custom.txt": "FROM secret:1\n",
+	})
+	if err := os.Symlink("nowhere.txt", filepath.Join(root, "dangling.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(root, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "locked"), 0o755) })
+	if _, err := os.Stat(filepath.Join(root, "locked", "custom.txt")); err == nil {
+		t.Skip("running as a user a mode 000 directory does not stop")
+	}
+	inv, err := Folder(t.Context(), root, FolderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notRead := strings.Join(inv.NotRead, "\n")
+	for _, want := range []string{"compose.yaml: the Dockerfile a build names, dangling.txt, does not exist",
+		"compose.yaml: the Dockerfile a build names, locked/custom.txt: permission denied"} {
+		if !strings.Contains(notRead, want) {
+			t.Errorf("not read %q, want %q", inv.NotRead, want)
+		}
+	}
+}
+
 // TestReadImagesCancelled: a scan cancelled after its walk does not read on as if it were not.
 func TestReadImagesCancelled(t *testing.T) {
 	root := writeTree(t, map[string]string{"Dockerfile": "FROM alpine:3.20\n"})
@@ -286,9 +319,16 @@ ONE
 FROM not-an-image:2
 TWO
 FROM ubuntu:24.04
+COPY <<'123' /tmp/Dockerfile
+FROM not-an-image:3
+123
+RUN --mount=type=cache,target="/tmp/my cache" <<EOF
+FROM not-an-image:4
+EOF
+FROM fedora:41
 `
 	refs, _ := dockerfileImages([]byte(raw), nil)
-	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04"}
+	want := []string{"alpine:3.20", "busybox:1", "debian:12", "ubuntu:24.04", "fedora:41"}
 	if !slices.Equal(refs, want) {
 		t.Errorf("refs %v, want %v", refs, want)
 	}

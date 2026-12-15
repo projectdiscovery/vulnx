@@ -329,6 +329,43 @@ func TestDotnetProjectGroupCondition(t *testing.T) {
 	}
 }
 
+// TestPylockVCSSelector: a dependency naming its vcs source links only the vcs entry of that name, not the
+// registry release.
+func TestPylockVCSSelector(t *testing.T) {
+	raw := `lock-version = '1.0'
+created-by = 'test'
+
+[[packages]]
+name = 'app'
+version = '1.0.0'
+dependencies = [{name = 'lib', vcs = {url = 'https://example.org/lib.git'}}]
+
+[[packages]]
+name = 'lib'
+vcs = {type = 'git', url = 'https://example.org/lib.git', commit-id = 'abc'}
+
+[[packages]]
+name = 'lib'
+version = '1.0.0'
+`
+	r, err := parsePylock([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := r.graph.parents["pkg:pypi/lib@1.0.0"]; len(p) != 0 {
+		t.Errorf("registry lib's parents %q: the dependency names the vcs one", p)
+	}
+	var vcs []string
+	for node, parents := range r.graph.parents {
+		if !strings.HasPrefix(node, "pkg:") {
+			vcs = append(vcs, parents...)
+		}
+	}
+	if len(vcs) != 1 || vcs[0] != "pkg:pypi/app@1.0.0" {
+		t.Errorf("the vcs lib's parents %q, want app", vcs)
+	}
+}
+
 // TestPylockLiteralDependencyFields: a dependency's name, version and index in TOML literal strings ('...') link it
 // as basic strings do, in both the table and the inline form.
 func TestPylockLiteralDependencyFields(t *testing.T) {

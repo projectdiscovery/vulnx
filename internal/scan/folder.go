@@ -733,9 +733,16 @@ func (w *folderWalk) readImages(ctx context.Context) error {
 					// not read, and said: a Dockerfile that is not there, or one outside the folder
 					queued[dockerfile] = true
 					shown, _ := filepath.Rel(w.root, dockerfile)
-					if _, err := os.Lstat(dockerfile); err != nil {
+					_, err := os.Stat(dockerfile) // through a link: one to nothing names nothing
+					var pathErr *fs.PathError
+					switch {
+					case errors.Is(err, fs.ErrNotExist):
 						w.notRead(f.rel, fmt.Errorf("the Dockerfile a build names, %s, does not exist", filepath.ToSlash(shown)))
-					} else {
+					case errors.As(err, &pathErr): // the reason only: its path is this machine's
+						w.notRead(f.rel, fmt.Errorf("the Dockerfile a build names, %s: %w", filepath.ToSlash(shown), pathErr.Err))
+					case err != nil:
+						w.notRead(f.rel, fmt.Errorf("the Dockerfile a build names, %s: %w", filepath.ToSlash(shown), err))
+					default:
 						w.notRead(f.rel, fmt.Errorf("the Dockerfile a build names, %s, is outside the folder", filepath.ToSlash(shown)))
 					}
 				case !dockerfileName(filepath.Base(dockerfile)):

@@ -78,18 +78,47 @@ func expandOperand(operand string, vars map[string]string, m string, ok *bool) s
 	return out
 }
 
-// dockerfileHeredoc is a here-document's opening at the start of the text (<<EOF, <<-EOF, <<"EOF"), its delimiter
-// the third group.
-var dockerfileHeredoc = regexp.MustCompile(`^<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)["']?`)
+// dockerfileHeredoc is a here-document's opening at the start of the text (<<EOF, <<-EOF, <<"EOF", <<'123'), its
+// delimiter the third group: a word, which BuildKit takes with digits first too.
+var dockerfileHeredoc = regexp.MustCompile(`^<<(-?)(["']?)([A-Za-z0-9_]+)["']?`)
 
-// heredocDelimiters is the delimiters of the here-documents a RUN, COPY or ADD line opens, given the fields after
+// skipFlags is an instruction's text after its flags (--mount=..., --chmod=...), each flag ending at the first
+// space outside quotes: --mount=type=cache,target="/tmp/my cache" is one flag.
+func skipFlags(rest string) string {
+	for {
+		rest = strings.TrimLeft(rest, " \t")
+		if !strings.HasPrefix(rest, "--") {
+			return rest
+		}
+		quote := byte(0)
+		i := 0
+		for ; i < len(rest); i++ {
+			c := rest[i]
+			if quote != 0 {
+				if c == '\\' && quote == '"' {
+					i++
+				} else if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '\\' {
+				i++
+			} else if c == ' ' || c == '\t' {
+				break
+			}
+		}
+		rest = rest[min(i, len(rest)):]
+	}
+}
+
+// heredocDelimiters is the delimiters of the here-documents a RUN, COPY or ADD line opens, given its text after
 // the instruction: none in the JSON form (["echo", "<<EOF"] is an argument, as BuildKit reads it), and none inside
 // quotes ("<<EOF" is text). A here-string (<<<) is none.
-func heredocDelimiters(fields []string) []string {
-	for len(fields) > 0 && strings.HasPrefix(fields[0], "--") {
-		fields = fields[1:] // flags: --mount=..., --chmod=...
-	}
-	rest := strings.Join(fields, " ")
+func heredocDelimiters(rest string) []string {
+	rest = skipFlags(rest)
 	if strings.HasPrefix(rest, "[") {
 		return nil
 	}
@@ -145,7 +174,7 @@ func dockerfileLines(raw []byte) []string {
 		if s := strings.TrimSpace(cur.String()); s != "" {
 			lines = append(lines, s)
 			if f := strings.Fields(s); slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(f[0])) {
-				heredocs = append(heredocs, heredocDelimiters(f[1:])...)
+				heredocs = append(heredocs, heredocDelimiters(s[len(f[0]):])...)
 			}
 		}
 		cur.Reset()

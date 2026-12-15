@@ -111,6 +111,17 @@ func bunSegments(key string) []string {
 	return names
 }
 
+// bunMaxKeyDepth bounds the slashes in a package's key: node_modules nested deeper than any install makes, which
+// would make finding each dependency quadratic in the key's length.
+const bunMaxKeyDepth = 256
+
+// bunLocalTarball is whether a descriptor's version is a tarball on disk, which bun 1.3 writes as the path given
+// (./foo.tgz) without file:.
+func bunLocalTarball(how string) bool {
+	return strings.HasPrefix(how, "./") || strings.HasPrefix(how, "../") || strings.HasPrefix(how, "/") ||
+		strings.HasPrefix(how, "~") || strings.HasSuffix(how, ".tgz") || strings.HasSuffix(how, ".tar.gz")
+}
+
 // parseBunLock reads bun.lock. Each package's dependency is found the way node finds it: in the package's own
 // node_modules first, then in each enclosing one, then at the top.
 func parseBunLock(raw []byte) (lockResult, error) {
@@ -126,6 +137,9 @@ func parseBunLock(raw []byte) (lockResult, error) {
 	deps := map[string][]string{}  // package key -> the names it depends on
 	members := map[string]string{} // workspace path -> the member's package key
 	for _, key := range sortedKeys(lock.Packages) {
+		if strings.Count(key, "/") > bunMaxKeyDepth {
+			return lockResult{}, fmt.Errorf("bun.lock: package %.80q... is nested too deep to be node_modules", key)
+		}
 		entry := lock.Packages[key]
 		if len(entry) == 0 {
 			continue
@@ -159,6 +173,8 @@ func parseBunLock(raw []byte) (lockResult, error) {
 			n := r.keep(name, lock.Workspaces[p].Version, "a workspace member of this project")
 			r.graph.setDirect(n)
 			node[key] = n
+		case bunLocalTarball(how):
+			node[key] = r.skip(name, "", "a local path")
 		case npmVersionSource(how) != "":
 			node[key] = r.skip(name, "", npmVersionSource(how))
 		case how == "":
