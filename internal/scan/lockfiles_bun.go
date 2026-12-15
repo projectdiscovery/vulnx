@@ -126,8 +126,9 @@ func bunLocalTarball(how string) bool {
 	return (strings.HasSuffix(how, ".tgz") || strings.HasSuffix(how, ".tar.gz")) && !bunVersion.MatchString(how)
 }
 
-// bunVersion is a registry version: digits first, as semver has them.
-var bunVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+`)
+// bunVersion is a whole registry version: semver, with its prerelease and build parts (1.2.3-build.tgz is one;
+// 1.0.0.tgz is a file).
+var bunVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 
 // parseBunLock reads bun.lock. Each package's dependency is found the way node finds it: in the package's own
 // node_modules first, then in each enclosing one, then at the top.
