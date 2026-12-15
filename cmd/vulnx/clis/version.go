@@ -8,7 +8,7 @@ import (
 
 var (
 	// Version can be set via ldflags during build
-	Version = "v2.0.2"
+	Version = "v2.1.1"
 
 	disableUpdateCheck bool
 
