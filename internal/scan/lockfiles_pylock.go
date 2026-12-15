@@ -6,8 +6,10 @@ package scan
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -21,20 +23,39 @@ func pylockName(name string) bool {
 	return ok && ok2 && mid != "" && !strings.Contains(mid, ".") && path.Base(name) == name
 }
 
-// pylockVCSType is an inline vcs table's type: vcs = { type = "git", url = "..." }.
-var pylockVCSType = regexp.MustCompile(`(?:^|[\s{,])type\s*=\s*"([^"]+)"`)
+var (
+	// pylockVCSType is an inline vcs table's type: vcs = { type = "git", url = "..." }.
+	pylockVCSType = regexp.MustCompile(`(?:^|[\s{,])type\s*=\s*"([^"]+)"`)
+	// a dependency's index, which tells apart the packages of one name and version from two indexes
+	pylockDepIndex = regexp.MustCompile(`(?:^|[\s{,])index\s*=\s*"([^"]+)"`)
+	pylockLiteral  = regexp.MustCompile(`^'([^']*)'`)
+)
+
+// pylockString is a TOML string value's text: a basic string ("...", its escapes read) or a literal one ('...').
+func pylockString(value string) string {
+	if s := pylockLiteral.FindStringSubmatch(value); s != nil {
+		return s[1]
+	}
+	s := tomlLockString.FindString(value)
+	if u, err := strconv.Unquote(s); err == nil {
+		return u
+	}
+	return strings.Trim(s, `"`)
+}
 
 // pylockPackage is what parsePylock reads of a [[packages]] table.
 type pylockPackage struct {
 	name, version, index string
-	source, vcsType      string // vcs, directory or archive: not a release
-	deps                 string // the raw dependencies array
+	source, vcsType      string   // vcs, directory or archive: not a release
+	deps                 string   // the raw dependencies array
+	depTables            []string // each [[packages.dependencies]] table's keys, as an inline table's
 	hasDeps              bool
 }
 
 // parsePylock reads pylock.toml: a package with a version and no VCS, directory or archive source is a release
 // (its index other than PyPI given as repository_url); the others are not checked. Each package's optional
-// dependencies array names what it depends on; the file does not say what the project asks for.
+// dependencies (an array, or [[packages.dependencies]] tables) name what it depends on; the file does not say what
+// the project asks for. A lock-version of a major version other than 1 is an error, as PEP 751 has a reader do.
 func parsePylock(raw []byte) (lockResult, error) {
 	var pkgs []*pylockPackage
 	var cur *pylockPackage
@@ -58,16 +79,27 @@ func parsePylock(raw []byte) (lockResult, error) {
 			case table == "[[packages]]":
 				cur = &pylockPackage{}
 				pkgs = append(pkgs, cur)
+			case cur != nil && table == "[[packages.dependencies]]":
+				cur.depTables = append(cur.depTables, "")
+				cur.hasDeps = true
 			case cur != nil && (table == "[packages.vcs]" || table == "[packages.directory]" || table == "[packages.archive]"):
 				cur.source = strings.TrimSuffix(strings.TrimPrefix(table, "[packages."), "]")
 			}
 			continue
 		}
 		m := tomlKey.FindStringSubmatch(trimmed)
-		if m == nil || cur == nil {
+		if m == nil {
 			continue
 		}
 		key, value := m[1], strings.TrimSpace(m[2])
+		if table == "" && key == "lock-version" {
+			if v := pylockString(value); !strings.HasPrefix(v+".", "1.") {
+				return lockResult{}, fmt.Errorf("lock-version %q: only PEP 751 lock-version 1 is read", v)
+			}
+		}
+		if cur == nil {
+			continue
+		}
 		if strings.HasPrefix(value, "[") {
 			_, depth = tomlCode(value)
 			collecting = table == "[[packages]]" && key == "dependencies"
@@ -80,10 +112,11 @@ func parsePylock(raw []byte) (lockResult, error) {
 			}
 			continue
 		}
-		str := ""
-		if s := tomlLockString.FindStringSubmatch(value); s != nil {
-			str = s[1]
+		if table == "[[packages.dependencies]]" {
+			cur.depTables[len(cur.depTables)-1] += " " + key + " = " + value + ","
+			continue
 		}
+		str := pylockString(value)
 		switch table {
 		case "[[packages]]":
 			switch key {
@@ -132,17 +165,20 @@ func parsePylock(raw []byte) (lockResult, error) {
 		linked = linked || p.hasDeps
 	}
 	for i, p := range pkgs {
-		for _, dep := range inlineTables(p.deps) {
+		for _, dep := range append(inlineTables(p.deps), p.depTables...) {
 			name := uvDepName.FindStringSubmatch(dep)
 			if name == nil {
 				continue
 			}
-			version := ""
+			version, index := "", ""
 			if v := uvDepVer.FindStringSubmatch(dep); v != nil {
 				version = v[1]
 			}
+			if v := pylockDepIndex.FindStringSubmatch(dep); v != nil {
+				index = v[1]
+			}
 			for _, j := range byName[pypiName(name[1])] {
-				if version == "" || pkgs[j].version == version {
+				if (version == "" || pkgs[j].version == version) && (index == "" || pkgs[j].index == index) {
 					r.graph.edge(nodes[i], nodes[j])
 				}
 			}

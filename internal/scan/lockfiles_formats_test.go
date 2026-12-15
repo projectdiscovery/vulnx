@@ -88,6 +88,38 @@ archive = { url = "https://example.com/t.tar.gz" }
 	if r.graph.linked || r.graph.note == "" {
 		t.Errorf("no dependencies arrays: %+v", r.graph)
 	}
+	if _, err := parsePylock([]byte("lock-version = '2.0'\n[[packages]]\nname = \"a\"\nversion = \"1\"\n")); err == nil {
+		t.Error("lock-version 2.0 is read")
+	}
+	// literal strings, [[packages.dependencies]] tables, and a dependency told apart by its index
+	r, err = parsePylock([]byte(`lock-version = '1.0'
+
+[[packages]]
+name = 'app'
+version = '1.0'
+
+[[packages.dependencies]]
+name = "lib"
+index = "https://pypi.corp.example/simple"
+
+[[packages]]
+name = "lib"
+version = "2.0"
+index = "https://pypi.corp.example/simple"
+
+[[packages]]
+name = "lib"
+version = "2.0"
+index = "https://pypi.org/simple"
+`))
+	corpLib := "pkg:pypi/lib@2.0?repository_url=https%3A%2F%2Fpypi.corp.example%2Fsimple"
+	if err != nil || !slices.Equal(r.entries, []string{"pkg:pypi/app@1.0", corpLib, "pkg:pypi/lib@2.0"}) {
+		t.Fatalf("entries = %v (%v)", r.entries, err)
+	}
+	if !r.graph.linked || !slices.Equal(r.graph.parents[corpLib], []string{"pkg:pypi/app@1.0"}) ||
+		len(r.graph.parents["pkg:pypi/lib@2.0"]) != 0 {
+		t.Errorf("graph: %+v", r.graph)
+	}
 }
 
 // TestMixLock reads Elixir's mix.lock: hex releases (a private organization's as the namespace), git
@@ -140,8 +172,16 @@ func TestMixLock(t *testing.T) {
 			t.Errorf("graph: %v", r.graph.parents)
 		}
 	}
+	if i := slices.IndexFunc(r.skipped, func(c Component) bool { return c.Name == "bamboo_postmark" }); i < 0 || r.skipped[i].Reason != "a git dependency" {
+		t.Errorf("git dependency: %v", r.skipped)
+	}
 	if r.graph.scoped || !r.graph.linked || r.graph.note == "" {
 		t.Errorf("graph: %+v", r.graph)
+	}
+	// the first entry on the map's opening line
+	r, _ = parseMixLock([]byte(`%{"git_only": {:git, "https://github.com/o/r.git", "c6a7", []},` + "\n}\n"))
+	if len(r.skipped) != 1 || r.skipped[0].Name != "git_only" {
+		t.Errorf("first entry after %%{: %v", r.skipped)
 	}
 }
 
@@ -160,12 +200,33 @@ func TestDotnetProject(t *testing.T) {
     <PackageReference Include="Central" />
     <PackageReference Include="Overridden" VersionOverride="3.1.0" />
     <PackageReference Update="NotAReference" Version="1.0.0" />
+    <PackageReference Include="ChildOverride" Version="1.0.0"><VersionOverride>1.5.0</VersionOverride></PackageReference>
+    <PackageReference Include="HalfOpen" Version="[1.2.3" />
+    <PackageReference Include="HalfClosed" Version="1.2.3]" />
+    <PackageReference Include="Updated" Version="1.0.0" />
+    <PackageReference Include="Dropped" Version="1.0.0" />
+    <PackageReference Include="UpdatedIf" Version="1.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Update="updated" Version="2.0.0" />
+    <PackageReference Remove="Dropped" />
+    <PackageReference Update="UpdatedIf" Version="2.0.0" Condition="'$(Configuration)' == 'Debug'" />
   </ItemGroup>
 </Project>`,
-		"lib/Lib.fsproj":         `<Project><ItemGroup><PackageReference Include="FSharp.Core" Version="8.0.100" /></ItemGroup></Project>`,
-		"api/Api.csproj":         `<Project><ItemGroup><PackageReference Include="X" Version="1.0.0" /></ItemGroup></Project>`,
-		"api/packages.lock.json": `{"version": 1, "dependencies": {}}`,
+		"lib/Lib.fsproj":                  `<Project><ItemGroup><PackageReference Include="FSharp.Core" Version="8.0.100" /></ItemGroup></Project>`,
+		"api/Api.csproj":                  `<Project><ItemGroup><PackageReference Include="X" Version="1.0.0" /></ItemGroup></Project>`,
+		"api/packages.lock.json":          `{"version": 1, "dependencies": {}}`,
+		"multi/My Api.csproj":             `<Project><ItemGroup><PackageReference Include="X" Version="1.0.0" /></ItemGroup></Project>`,
+		"multi/Web.csproj":                `<Project><ItemGroup><PackageReference Include="X" Version="1.0.0" /></ItemGroup></Project>`,
+		"multi/packages.My_Api.lock.json": `{"version": 1, "dependencies": {}}`,
 	})
+	if lockParserForPath(root, "multi/My Api.csproj") != nil || lockParserForPath(root, "multi/Web.csproj") == nil {
+		t.Error("a project's own packages.<project>.lock.json is not taken as its lockfile")
+	}
+	if lockParserFor("packages.My_Api.lock.json") == nil || manifestEcosystem("multi/packages.My_Api.lock.json") != "nuget" ||
+		lockParserFor("packages..lock.json") != nil || lockParserFor("mypackages.lock.json") != nil {
+		t.Error("packages.<project>.lock.json is not read as nuget")
+	}
 	if lockParserForPath(root, "api/Api.csproj") != nil {
 		t.Error("a project with packages.lock.json beside it is read")
 	}
@@ -174,7 +235,7 @@ func TestDotnetProject(t *testing.T) {
 	}
 	r := parseAt(t, root, "worker/Worker.csproj")
 	want := []string{"pkg:nuget/StackExchange.Redis@2.2.4", "pkg:nuget/Aspire.Hosting.AppHost@13.6.5", "pkg:nuget/Npgsql@4.1.9",
-		"pkg:nuget/Overridden@3.1.0"}
+		"pkg:nuget/Overridden@3.1.0", "pkg:nuget/ChildOverride@1.5.0", "pkg:nuget/Updated@2.0.0"}
 	if !slices.Equal(r.entries, want) {
 		t.Errorf("entries = %v, want %v", r.entries, want)
 	}
@@ -182,7 +243,7 @@ func TestDotnetProject(t *testing.T) {
 	for _, s := range r.skipped {
 		skipped = append(skipped, s.Name)
 	}
-	if !slices.Equal(skipped, []string{"Serilog", "Floating", "FromProperty", "Central"}) {
+	if !slices.Equal(skipped, []string{"Serilog", "Floating", "FromProperty", "Central", "HalfOpen", "HalfClosed", "UpdatedIf"}) {
 		t.Errorf("skipped = %v", r.skipped)
 	}
 	if !r.graph.scoped || r.graph.linked || !r.graph.direct["pkg:nuget/Npgsql@4.1.9"] || !r.graph.direct["vulnx:nuget/Central@"] {
@@ -197,17 +258,35 @@ func TestDotnetProject(t *testing.T) {
 // with a Cargo.lock is read from the lockfile.
 func TestCargoWithoutLock(t *testing.T) {
 	root := writeTree(t, map[string]string{
-		"Cargo.toml":                  "[workspace] # all crates\nmembers = [\"tokio\"]\n",
-		"tokio/Cargo.toml":            "[package]\nname = \"tokio\"\n",
-		"lone/Cargo.toml":             "[package]\nname = \"lone\"\n",
-		"locked/Cargo.toml":           "[workspace]\nmembers = [\"a\"]\n",
-		"locked/Cargo.lock":           "version = 3\n",
-		"locked/a/Cargo.toml":         "[package]\nname = \"a\"\n",
-		"fixture/notcargo/Cargo.toml": "# nothing\n",
+		"Cargo.toml":                      "[workspace] # all crates\nmembers = [\"tokio\"]\n",
+		"tokio/Cargo.toml":                "[package]\nname = \"tokio\"\n",
+		"lone/Cargo.toml":                 "[package]\nname = \"lone\"\n",
+		"locked/Cargo.toml":               "[workspace]\nmembers = [\"a\"]\nexclude = [\n  \"examples/demo\",\n]\n",
+		"locked/examples/demo/Cargo.toml": "[package]\nname = \"demo\"\n",
+		"pkg/Cargo.toml":                  "[package]\nname = \"pkg\"\n",
+		"pkg/Cargo.lock":                  "version = 3\n",
+		"pkg/sub/Cargo.toml":              "[package]\nname = \"sub\"\n",
+		"locked/Cargo.lock":               "version = 3\n",
+		"locked/a/Cargo.toml":             "[package]\nname = \"a\"\n",
+		"fixture/notcargo/Cargo.toml":     "# nothing\n",
 	})
-	lone := writeTree(t, map[string]string{"crates/lone/Cargo.toml": "[package]\nname = \"lone\"\n"})
-	if p := lockParserForPath(lone, "crates/lone/Cargo.toml"); p == nil {
-		t.Error("a lone package with no Cargo.lock says nothing")
+	// a package the workspace above it excludes, or with no workspace above it, is its own root: a Cargo.lock
+	// above it is not its own
+	lone := writeTree(t, map[string]string{
+		"crates/lone/Cargo.toml":      "[package]\nname = \"lone\"\n",
+		"ws/Cargo.toml":               "[workspace]\nmembers = [\"a\"]\nexclude = [\n  \"examples/demo\",\n]\n",
+		"ws/Cargo.lock":               "version = 3\n",
+		"ws/a/Cargo.toml":             "[package]\nname = \"a\"\n",
+		"ws/examples/demo/Cargo.toml": "[package]\nname = \"demo\"\n",
+		"pkg/Cargo.toml":              "[package]\nname = \"pkg\"\n",
+		"pkg/Cargo.lock":              "version = 3\n",
+		"pkg/sub/Cargo.toml":          "[package]\nname = \"sub\"\n",
+	})
+	for rel, want := range map[string]bool{"crates/lone/Cargo.toml": true, "ws/a/Cargo.toml": false,
+		"ws/examples/demo/Cargo.toml": true, "pkg/Cargo.toml": false, "pkg/sub/Cargo.toml": true} {
+		if p := lockParserForPath(lone, rel); (p != nil) != want {
+			t.Errorf("%s: says there is no Cargo.lock %v, want %v", rel, p != nil, want)
+		}
 	}
 	for rel, wantErr := range map[string]bool{"Cargo.toml": true, "tokio/Cargo.toml": false,
 		"locked/Cargo.toml": false, "locked/a/Cargo.toml": false, "fixture/notcargo/Cargo.toml": false} {

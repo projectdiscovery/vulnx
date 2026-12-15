@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 )
 
@@ -14,6 +15,17 @@ type nugetPackage struct {
 	Type         string            `json:"type"` // Direct, Transitive, CentralTransitive or Project
 	Resolved     string            `json:"resolved"`
 	Dependencies map[string]string `json:"dependencies"`
+}
+
+// nugetLockName is whether a file name is a NuGet lockfile's: packages.lock.json, or packages.<project>.lock.json
+// (a project's own, where several share a directory).
+func nugetLockName(name string) bool {
+	if name == "packages.lock.json" {
+		return true
+	}
+	mid, ok := strings.CutPrefix(name, "packages.")
+	mid, ok2 := strings.CutSuffix(mid, ".lock.json")
+	return ok && ok2 && mid != "" && path.Base(name) == name
 }
 
 // nugetPurl is a NuGet package's purl: its id as written (ids compare without case), at the version restored.

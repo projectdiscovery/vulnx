@@ -17,7 +17,8 @@ import (
 )
 
 var (
-	mixEntry = regexp.MustCompile(`^\s*"([^"]+)"\s*:\s*\{\s*:(\w+)\s*,(.*)$`)
+	// an entry, the first one maybe on the map's opening line: %{"plug": {...},
+	mixEntry = regexp.MustCompile(`^\s*(?:%\{\s*)?"([^"]+)"\s*:\s*\{\s*:(\w+)\s*,(.*)$`)
 	// a hex entry's package and version: :plug, "1.15.3"
 	mixHex = regexp.MustCompile(`^\s*:"?([A-Za-z0-9_.-]+)"?\s*,\s*"([^"]+)"`)
 	// a dependency in a hex entry's list: {:mime, "~> 1.0", [...]}

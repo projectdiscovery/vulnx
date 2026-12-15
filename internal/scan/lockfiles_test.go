@@ -368,6 +368,8 @@ func TestRequirementReferences(t *testing.T) {
 		"--editable ./editable_b",
 		"--editable=./editable_c",
 		"named @ https://example.com/named.zip",
+		"tight@https://example.com/dl/download-1.0.zip",
+		"spaced[extra] @https://example.com/dl/other-2.0.zip",
 		"django==3.2.0",
 	}, "\n")
 	r, err := parseRequirements([]byte(raw))
@@ -378,7 +380,7 @@ func TestRequirementReferences(t *testing.T) {
 		"pkg_one": "a URL or local path", "foo": "a URL or local path", "other": "a URL or local path",
 		"pkg": "a URL or local path", "wheely": "a URL or local path", "bar": "an editable install",
 		"editable_a": "an editable install", "editable_b": "an editable install", "editable_c": "an editable install",
-		"named": "a URL or local path",
+		"named": "a URL or local path", "tight": "a URL or local path", "spaced": "a URL or local path",
 	}
 	got := map[string]string{}
 	for _, c := range r.skipped {

@@ -116,7 +116,7 @@ func manifestEcosystem(source string) string {
 		return "pypi" // every .txt file a folder scan reads is a pip requirements file (lockParserForPath)
 	case pylockName(name):
 		return "pypi"
-	case dotnetProject(name):
+	case dotnetProject(name) || nugetLockName(name):
 		return "nuget"
 	case strings.HasSuffix(name, "-gradle.lockfile") || gradleLegacyLock(source):
 		return "maven"

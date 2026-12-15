@@ -37,8 +37,13 @@ func lockParserForPath(root, rel string) lockParser {
 	case requirementsPath(root, rel):
 		return requirementsAt(root, rel)
 	case dotnetProject(name):
-		if folderFileExists(root, path.Join(path.Dir(rel), "packages.lock.json")) {
-			return nil // the lockfile beside it names what was restored
+		// the lockfile beside it names what was restored: packages.<project>.lock.json (a space in the project's
+		// name written _) where several projects share the directory, else packages.lock.json
+		project := strings.ReplaceAll(strings.TrimSuffix(name, path.Ext(name)), " ", "_")
+		for _, lock := range []string{"packages." + project + ".lock.json", "packages.lock.json"} {
+			if folderFileExists(root, path.Join(path.Dir(rel), lock)) {
+				return nil
+			}
 		}
 		return parseProjectFile
 	case name == "Cargo.toml":
@@ -102,7 +107,8 @@ func readHead(root, rel string, n int64) []byte {
 	return head
 }
 
-// folderFileExists is whether rel names a file inside root.
+// folderFileExists is whether rel names a regular file inside root (a link to one inside it included): a FIFO or a
+// device named like a lockfile is not one.
 func folderFileExists(root, rel string) bool {
 	dir, err := os.OpenRoot(root)
 	if err != nil {
@@ -110,7 +116,7 @@ func folderFileExists(root, rel string) bool {
 	}
 	defer func() { _ = dir.Close() }()
 	st, err := dir.Stat(filepath.FromSlash(rel))
-	return err == nil && !st.IsDir()
+	return err == nil && st.Mode().IsRegular()
 }
 
 // inFolder is target, a path relative to the file at rel, as a path relative to the folder; false for a URL, an
@@ -190,7 +196,12 @@ func readRequirementTree(root, rel string, raw []byte) (lockResult, error) {
 	}
 	var files []read
 	constraints := map[string]string{}
-	seen := map[string]bool{rel: true}
+	// each file once in each role: one read as constraints (-c) may still be included (-r)
+	type visited struct {
+		rel        string
+		constraint bool
+	}
+	seen := map[visited]bool{{rel, false}: true}
 	var visit func(rel string, raw []byte, constraint bool) error
 	visit = func(rel string, raw []byte, constraint bool) error {
 		f, err := readRequirements(raw, requirementsContext{})
@@ -205,14 +216,16 @@ func readRequirementTree(root, rel string, raw []byte) (lockResult, error) {
 		}
 		for _, inc := range f.includes {
 			target, ok := inFolder(rel, inc.target)
-			if !ok || seen[target] || len(seen) >= maxRequirementFiles {
+			// pip reads a file by how the line naming it does: -r in a constraints file still names requirements
+			key := visited{target, inc.constraint}
+			if !ok || seen[key] || len(seen) >= maxRequirementFiles {
 				continue
 			}
-			seen[target] = true
+			seen[key] = true
 			// an included file that is missing or unreadable is passed over, as one that is read where it lies
 			// says so on its own
 			if raw, err := readInFolder(root, target, fsread.MaxPackageDB); err == nil {
-				_ = visit(target, raw, constraint || inc.constraint)
+				_ = visit(target, raw, inc.constraint)
 			}
 		}
 		return err
@@ -349,20 +362,33 @@ func cargoManifestAt(root, rel string) lockParser {
 	if !tables["workspace"] && !tables["package"] {
 		return nil
 	}
-	for d := path.Dir(rel); ; d = path.Dir(d) {
-		if folderFileExists(root, path.Join(d, "Cargo.lock")) {
-			return nil
-		}
-		if d != path.Dir(rel) && !tables["workspace"] {
-			if above, err := readInFolder(root, path.Join(d, "Cargo.toml"), fsread.MaxConfigFile); err == nil && cargoTables(above)["workspace"] {
+	dir := path.Dir(rel)
+	// a package's workspace root is the first directory above it whose Cargo.toml has a [workspace] that does not
+	// exclude it, as cargo finds it; with none, the package is its own root and its Cargo.lock lies beside it
+	if !tables["workspace"] {
+		for d := dir; d != "." && d != "/"; {
+			d = path.Dir(d)
+			above, err := readInFolder(root, path.Join(d, "Cargo.toml"), fsread.MaxConfigFile)
+			if err == nil && cargoTables(above)["workspace"] && !cargoExcluded(above, d, dir) {
 				return nil // the workspace's root says so
 			}
 		}
-		if d == "." || d == "/" {
-			break
-		}
+	}
+	if folderFileExists(root, path.Join(dir, "Cargo.lock")) {
+		return nil
 	}
 	return func([]byte) (lockResult, error) { return lockResult{}, errNoCargoLock }
+}
+
+// cargoExcluded is whether the workspace whose Cargo.toml (raw) is in wsDir excludes the package in dir: its
+// [workspace] exclude names dir or a directory above it.
+func cargoExcluded(raw []byte, wsDir, dir string) bool {
+	for _, ex := range tomlStrings(tomlSections(raw)["workspace"]["exclude"]) {
+		if p := path.Join(wsDir, ex); dir == p || strings.HasPrefix(dir, p+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // cargoTables is which of a Cargo.toml's top-level tables are present: [workspace], [package].

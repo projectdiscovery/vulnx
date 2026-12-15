@@ -60,6 +60,10 @@ func TestRequirementsFiles(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root, "escape.txt")); err != nil {
 		t.Fatal(err)
 	}
+	// what -r ../outside.txt names exists, beside the folder
+	if err := os.WriteFile(filepath.Join(filepath.Dir(root), "outside.txt"), []byte("beside==1.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for rel, want := range map[string]bool{"requirements.txt": true, "requirements/base.txt": true, "dev-requirements.txt": true,
 		"requirements-test.txt": true, "docs/locked.txt": true, "tools/uv.txt": true, "notes.txt": false,
 		"constraints.txt": false, "requirements/README.txt": false, "loop/a.txt": false} {
@@ -139,5 +143,20 @@ func TestGoModPaths(t *testing.T) {
 		if r := parseAt(t, root, rel); !slices.Contains(r.entries, "pkg:golang/github.com/pkg/errors@v0.9.1") {
 			t.Errorf("%s: %v", rel, r.entries)
 		}
+	}
+}
+
+// TestRequirementsIncludeRoles reads an included file by how the line naming it does: -r in a constraints file
+// names requirements, and a file read as constraints (-c) is still read for what it names when -r includes it.
+func TestRequirementsIncludeRoles(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"requirements.txt": "-c constraints.txt\n-c shared.txt\n-r shared.txt\n",
+		"constraints.txt":  "-r more.txt\n",
+		"more.txt":         "extra==1.0\n",
+		"shared.txt":       "shared==2.0\n",
+	})
+	r := parseAt(t, root, "requirements.txt")
+	if want := []string{"pkg:pypi/extra@1.0", "pkg:pypi/shared@2.0"}; !slices.Equal(sortedEntries(r), want) {
+		t.Errorf("entries = %v, want %v", sortedEntries(r), want)
 	}
 }

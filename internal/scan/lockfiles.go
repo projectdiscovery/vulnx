@@ -116,8 +116,9 @@ var lockParsers = map[string]lockParser{
 	"mix.lock":            parseMixLock,
 }
 
-// lockParserFor is the parser for a file name: a lockfile's, *requirements*.txt's, pylock.<name>.toml's, or a Gradle
-// lockfile's (buildscript-gradle.lockfile). A folder walk asks lockParserForPath, which knows where the file lies.
+// lockParserFor is the parser for a file name: a lockfile's, *requirements*.txt's, pylock.<name>.toml's, a Gradle
+// lockfile's (buildscript-gradle.lockfile) or packages.<project>.lock.json. A folder walk asks lockParserForPath,
+// which knows where the file lies.
 func lockParserFor(name string) lockParser {
 	if p := lockParsers[name]; p != nil {
 		return p
@@ -130,6 +131,9 @@ func lockParserFor(name string) lockParser {
 	}
 	if strings.HasSuffix(name, "-gradle.lockfile") {
 		return parseGradleLock
+	}
+	if nugetLockName(name) {
+		return parseNuGetLock
 	}
 	return nil
 }
@@ -177,12 +181,16 @@ var (
 	distFile = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._]*?)-[0-9][^/]*\.(?:tar\.gz|tgz|tar\.bz2|zip|whl)$`)
 )
 
+// namedReference is a PEP 508 direct reference's start, its name before the @ (with or without spaces round it):
+// name @ https://..., name[extra]@https://...
+var namedReference = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\s*(?:\[[^\]]*\])?\s*@`)
+
 // referenceName reads a requirement that names a URL or a path instead of a release (https://.../pkg-1.0.tar.gz,
 // git+https://...#egg=pkg, ./libs/pkg, file:///...): the project's name from its egg fragment, its distribution
 // file's name or its last path element. ok is false for a requirement that is not such a reference, including
 // "name @ url" (requirementName reads that one's name).
 func referenceName(req string) (name string, ok bool) {
-	isURL := strings.Contains(req, "://") && !strings.Contains(req, " @ ") && !strings.Contains(req, "@ ")
+	isURL := strings.Contains(req, "://") && !namedReference.MatchString(req)
 	isPath := strings.HasPrefix(req, ".") || strings.HasPrefix(req, "/") || strings.HasPrefix(req, "~") ||
 		strings.HasPrefix(req, "file:") || strings.Contains(req, "/") && !strings.Contains(req, "@")
 	if !isURL && !isPath {
@@ -303,9 +311,17 @@ func requirementsOption(line string) (requirementsInclude, bool) {
 func readRequirements(raw []byte, ctx requirementsContext) (requirementsFile, error) {
 	f := requirementsFile{r: lockResult{eco: "pypi"}, pins: map[string]string{}}
 	r := &f.r
-	byName := map[string]string{}
 	var via [][2]string // name asked for, by: a package name or "" for the project
 	cur, inVia, annotated := "", false, false
+	// name -> its pins: more than one where environment markers pin it per platform (uv pip compile --universal),
+	// and a "# via" naming it does not say which, so each is a parent
+	byName := map[string][]string{}
+	pin := func(name, n string) {
+		cur = n
+		if k := pypiName(name); !slices.Contains(byName[k], n) {
+			byName[k] = append(byName[k], n)
+		}
+	}
 	addVia := func(by string) {
 		by = strings.TrimSpace(by)
 		if cur == "" || by == "" {
@@ -348,8 +364,7 @@ func readRequirements(raw []byte, ctx requirementsContext) (requirementsFile, er
 		if target, ok := editableTarget(line); ok {
 			name, _ := referenceName(target)
 			name = local(target, name)
-			cur = r.skip(name, "", "an editable install")
-			byName[pypiName(name)] = cur
+			pin(name, r.skip(name, "", "an editable install"))
 			return
 		}
 		if strings.HasPrefix(line, "-") {
@@ -362,11 +377,9 @@ func readRequirements(raw []byte, ctx requirementsContext) (requirementsFile, er
 		req = strings.TrimSpace(strings.Split(strings.Join(strings.Fields(req), " "), " --hash")[0])
 		if name, ok := referenceName(req); ok { // a URL or path line: pip installs what it names, no release
 			name = local(req, name)
-			cur = r.skip(name, "", "a URL or local path")
-			byName[pypiName(name)] = cur
+			pin(name, r.skip(name, "", "a URL or local path"))
 		} else if m := pinnedRequirement.FindStringSubmatch(req); m != nil && !strings.Contains(m[2], "*") {
-			cur = r.add(pypiPurl(m[1], m[2]))
-			byName[pypiName(m[1])] = cur
+			pin(m[1], r.add(pypiPurl(m[1], m[2])))
 			f.pins[pypiName(m[1])] = m[2]
 		} else {
 			name := req
@@ -374,15 +387,14 @@ func readRequirements(raw []byte, ctx requirementsContext) (requirementsFile, er
 				name = m
 			}
 			reason := "no version pinned"
-			if strings.Contains(req, "://") || strings.Contains(req, " @ ") {
+			if strings.Contains(req, "://") || namedReference.MatchString(req) {
 				reason = "a URL or local path"
 			}
 			if v, ok := ctx.constraints[pypiName(name)]; ok && reason == "no version pinned" {
-				cur = r.add(pypiPurl(name, v))
+				pin(name, r.add(pypiPurl(name, v)))
 			} else {
-				cur = r.skip(name, "", reason)
+				pin(name, r.skip(name, "", reason))
 			}
-			byName[pypiName(name)] = cur
 		}
 		if i := strings.Index(full, " # via "); i >= 0 { // an older pip-compile: name==1.0  # via a, b
 			for _, by := range strings.Split(full[i+len(" # via "):], ",") {
@@ -399,7 +411,9 @@ func readRequirements(raw []byte, ctx requirementsContext) (requirementsFile, er
 		if v[1] == "" {
 			r.graph.setDirect(v[0])
 		} else {
-			r.graph.edge(byName[v[1]], v[0])
+			for _, parent := range byName[v[1]] {
+				r.graph.edge(parent, v[0])
+			}
 		}
 	}
 	return f, err
@@ -626,6 +640,12 @@ func parseUVLock(raw []byte) (lockResult, error) {
 		return lockResult{}, err
 	}
 	r := lockResult{eco: "pypi", graph: newGraph(true, true, "")}
+	// the workspace's members, where it has more than the project itself ([manifest] members): any other editable or
+	// virtual source is a path dependency outside the workspace
+	members := map[string]bool{}
+	for _, m := range tomlStrings(tomlSections(raw)["manifest"]["members"]) {
+		members[pypiName(m)] = true
+	}
 	byName := map[string][]int{}
 	nodes := make([]string, len(pkgs))
 	own := make([]bool, len(pkgs))
@@ -637,6 +657,10 @@ func parseUVLock(raw []byte) (lockResult, error) {
 		}
 		switch kind {
 		case "editable", "virtual":
+			if where != "." && !members[pypiName(p["name"])] {
+				nodes[i] = r.skip(p["name"], p["version"], "a URL or local path")
+				break
+			}
 			own[i] = true
 			if where != "." {
 				nodes[i] = r.keep(p["name"], p["version"], "a workspace member of this project")
@@ -717,6 +741,10 @@ func parseCargoLock(raw []byte) (lockResult, error) {
 				if len(fields) > 1 && pkgs[j]["version"] != fields[1] {
 					continue
 				}
+				// "name version (source)", written where the name and version alone are ambiguous
+				if len(fields) > 2 && cargoSource(pkgs[j]["source"]) != cargoSource(strings.Trim(fields[2], "()")) {
+					continue
+				}
 				if p["source"] == "" {
 					r.graph.setDirect(nodes[j])
 				}
@@ -725,6 +753,12 @@ func parseCargoLock(raw []byte) (lockResult, error) {
 		}
 	}
 	return r, nil
+}
+
+// cargoSource is a Cargo source ID without a git source's commit (#...), which a dependency's ID may leave out.
+func cargoSource(source string) string {
+	source, _, _ = strings.Cut(source, "#")
+	return source
 }
 
 // publicRegistry is whether a registry URL is on one of the ecosystem's public hosts (or names no host).
@@ -790,7 +824,7 @@ func readGoMod(raw []byte) (goModFile, error) {
 		if i := strings.Index(line, "//"); i >= 0 {
 			line, comment = line[:i], line[i+2:]
 		}
-		fields := strings.Fields(line)
+		fields := goModFields(line)
 		if len(fields) == 0 {
 			continue
 		}
@@ -846,6 +880,32 @@ func readGoMod(raw []byte) (goModFile, error) {
 		}
 	}
 	return f, sc.Err()
+}
+
+// goModFields is a go.mod line's fields: a quoted one ("../my dir", `path`) is one field, quotes kept (unquote
+// removes them).
+func goModFields(line string) []string {
+	var out []string
+	for line = strings.TrimSpace(line); line != ""; line = strings.TrimSpace(line) {
+		end := strings.IndexAny(line, " \t")
+		if q := line[0]; q == '"' || q == '`' {
+			end = len(line)
+			for i := 1; i < len(line); i++ {
+				if q == '"' && line[i] == '\\' {
+					i++
+				} else if line[i] == q {
+					end = i + 1
+					break
+				}
+			}
+		}
+		if end < 0 {
+			end = len(line)
+		}
+		out = append(out, line[:end])
+		line = line[end:]
+	}
+	return out
 }
 
 // parseGoModWith reads a go.mod in a workspace whose go.work replaces work (they win over the module's own, as the
