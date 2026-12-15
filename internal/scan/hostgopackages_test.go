@@ -1,8 +1,10 @@
 package scan
 
 import (
+	"debug/buildinfo"
 	"encoding/json"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -79,5 +81,20 @@ func TestGoPackagesUnknown(t *testing.T) {
 	}
 	if len(lists) != 1 || lists["pkg:golang/x.org/n@v1.0.0"] != `["x.org/n"]` {
 		t.Errorf("%v", lists)
+	}
+}
+
+// TestGoPackagesVersionedMain sends a versioned main module's packages (go install path@version) with its entry,
+// and an unversioned one's with none.
+func TestGoPackagesVersionedMain(t *testing.T) {
+	pkgs := map[string]bool{"x.org/tool/internal/run": true, "net/http": true}
+	bi := &buildinfo.BuildInfo{GoVersion: "go1.24.1", Main: debug.Module{Path: "x.org/tool", Version: "v1.2.3"}}
+	got := goPackagesByEntry(bi, pkgs)
+	if !slices.Equal(got["pkg:golang/x.org/tool@v1.2.3"], []string{"x.org/tool/internal/run"}) {
+		t.Errorf("versioned main: %v", got)
+	}
+	bi.Main.Version = "(devel)"
+	if got := goPackagesByEntry(bi, pkgs); len(got) != 1 || len(got["pkg:golang/stdlib@1.24.1"]) != 1 {
+		t.Errorf("devel main: %v", got)
 	}
 }

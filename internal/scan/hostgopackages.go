@@ -3,7 +3,6 @@ package scan
 import (
 	"debug/buildinfo"
 	"debug/elf"
-	"debug/gosym"
 	"debug/macho"
 	"encoding/binary"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -29,22 +29,16 @@ const maxPclntab = 256 << 20
 
 // goPackageNames reads the import paths a Go executable's function table names.
 func goPackageNames(r io.ReaderAt) (map[string]bool, error) {
-	tab, text, err := pclntabFrom(r)
+	tab, err := pclntabFrom(r)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]bool{}
+	// a table layout this reader does not know is an error, not the standard library's reader's list: that one
+	// leaves out the functions only inlined, so a package could be missing from it
 	names, err := funcNames(tab)
 	if err != nil {
-		// a table layout this reader does not know: the standard library's reader, which lists functions with
-		// a body of their own (an inlined-only package is missed, so a result from it says less)
-		t, terr := gosym.NewTable(nil, gosym.NewLineTable(tab, text))
-		if terr != nil {
-			return nil, errors.Join(err, terr)
-		}
-		for _, f := range t.Funcs {
-			names = append(names, f.Name)
-		}
+		return nil, err
 	}
 	for _, n := range names {
 		if p := symbolPackage(n); p != "" {
@@ -129,9 +123,8 @@ func symbolPackage(symbol string) string {
 	return goUnescape(p)
 }
 
-// pclntabFrom returns a Go executable's pclntab section and the address of its text section (ELF, Mach-O,
-// universal: its first architecture).
-func pclntabFrom(r io.ReaderAt) ([]byte, uint64, error) {
+// pclntabFrom returns a Go executable's pclntab section (ELF, Mach-O, universal: its first architecture).
+func pclntabFrom(r io.ReaderAt) ([]byte, error) {
 	section := func(s interface{ Data() ([]byte, error) }, size uint64) ([]byte, error) {
 		if size > maxPclntab {
 			return nil, errors.New("pclntab over the size limit")
@@ -139,45 +132,44 @@ func pclntabFrom(r io.ReaderAt) ([]byte, uint64, error) {
 		return s.Data()
 	}
 	if f, err := elf.NewFile(r); err == nil {
-		s, t := f.Section(".gopclntab"), f.Section(".text")
-		if s == nil || t == nil {
-			return nil, 0, errors.New("no Go function table")
+		s := f.Section(".gopclntab")
+		if s == nil {
+			return nil, errors.New("no Go function table")
 		}
-		tab, err := section(s, s.Size)
-		return tab, t.Addr, err
+		return section(s, s.Size)
 	}
 	var mf *macho.File
 	if ff, err := macho.NewFatFile(r); err == nil {
 		if len(ff.Arches) == 0 {
-			return nil, 0, errors.New("an empty universal binary")
+			return nil, errors.New("an empty universal binary")
 		}
 		mf = ff.Arches[0].File
 	} else if f, err := macho.NewFile(r); err == nil {
 		mf = f
 	} else {
-		return nil, 0, errors.New("not an ELF or Mach-O executable")
+		return nil, errors.New("not an ELF or Mach-O executable")
 	}
-	s, t := mf.Section("__gopclntab"), mf.Section("__text")
-	if s == nil || t == nil {
-		return nil, 0, errors.New("no Go function table")
+	s := mf.Section("__gopclntab")
+	if s == nil {
+		return nil, errors.New("no Go function table")
 	}
-	tab, err := section(s, s.Size)
-	return tab, t.Addr, err
+	return section(s, s.Size)
 }
 
 // goModulePrefix is a module of an executable: the import path its packages start with and its entry.
 type goModulePrefix struct{ path, entry string }
 
 // goModulePrefixes are an executable's modules longest path first (a nested module before its parent), each with
-// the entry it is sent as; the main module and modules with no version have no entry: their packages are not sent.
-// Code from a module replaced by another is compiled under the original path, so the original path leads to the
-// replacement's entry.
+// the entry it is sent as; modules with no version (a main module built from a checkout) have no entry: their
+// packages are not sent. A main module with a version (go install path@version) is sent as an entry, as
+// goModulesFrom does, so its packages go with it. Code from a module replaced by another is compiled under the
+// original path, so the original path leads to the replacement's entry.
 func goModulePrefixes(bi *buildinfo.BuildInfo) []goModulePrefix {
 	var out []goModulePrefix
-	if bi.Main.Path != "" {
-		out = append(out, goModulePrefix{path: bi.Main.Path})
-	}
-	for _, m := range bi.Deps {
+	for _, m := range append([]*debug.Module{&bi.Main}, bi.Deps...) {
+		if m.Path == "" {
+			continue
+		}
 		path, version := m.Path, m.Version
 		if m.Replace != nil {
 			version = m.Replace.Version
