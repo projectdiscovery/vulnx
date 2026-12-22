@@ -201,3 +201,29 @@ func TestVEXComponentDecodesPURL(t *testing.T) {
 		}
 	}
 }
+
+func TestVEXDuplicateUpgradesUndeterminedToAffected(t *testing.T) {
+	res := StackResult{Items: []StackItem{
+		{Input: "npm/minimist@1.2.5", Package: "npm/minimist", Version: "1.2.5",
+			Undetermined: []StackAdvisory{{CVE: "CVE-2021-44906", Reason: "project_range_unknown"}}},
+		{Input: "pkg:npm/minimist@1.2.5", Package: "npm/minimist", Version: "1.2.5",
+			AdvisoryRows: []StackAdvisory{{CVE: "CVE-2021-44906", FixedIn: "1.2.6"}}},
+	}}
+	st := vexStatements(res)
+	if len(st) != 1 || st[0].status != "affected" || st[0].fix != "1.2.6" || st[0].detail != "" {
+		t.Fatalf("statements %+v, want single affected statement with fix 1.2.6 and empty detail", st)
+	}
+}
+
+func TestVEXDuplicateAffectedFirstStaysAffected(t *testing.T) {
+	res := StackResult{Items: []StackItem{
+		{Input: "pkg:npm/minimist@1.2.5", Package: "npm/minimist", Version: "1.2.5",
+			AdvisoryRows: []StackAdvisory{{CVE: "CVE-2021-44906", FixedIn: "1.2.6"}}},
+		{Input: "npm/minimist@1.2.5", Package: "npm/minimist", Version: "1.2.5",
+			Undetermined: []StackAdvisory{{CVE: "CVE-2021-44906", Reason: "project_range_unknown"}}},
+	}}
+	st := vexStatements(res)
+	if len(st) != 1 || st[0].status != "affected" || st[0].fix != "1.2.6" || st[0].detail != "" {
+		t.Fatalf("statements %+v, want single affected statement with fix 1.2.6 and empty detail", st)
+	}
+}

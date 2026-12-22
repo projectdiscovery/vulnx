@@ -80,8 +80,12 @@ func vexStatements(res StackResult) []vexStatement {
 			return
 		}
 		k := s.cve + "|" + s.product
-		// a duplicate row keeps the first statement but can still supply its fixed version
+		// a duplicate row promotes under_investigation to affected and can still supply a fixed version
 		if i, ok := seen[k]; ok {
+			if out[i].status != "affected" && s.status == "affected" {
+				out[i].status = s.status
+				out[i].detail = s.detail
+			}
 			if out[i].fix == "" {
 				out[i].fix = s.fix
 			}
