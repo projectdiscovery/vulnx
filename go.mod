@@ -6,9 +6,9 @@ require (
 	github.com/jedib0t/go-pretty/v6 v6.9.6
 	github.com/logrusorgru/aurora v2.0.3+incompatible
 	github.com/pkg/errors v0.9.1
-	github.com/projectdiscovery/gologger v1.1.79
-	github.com/projectdiscovery/retryablehttp-go v1.3.39
-	github.com/projectdiscovery/utils v0.12.1
+	github.com/projectdiscovery/gologger v1.1.80
+	github.com/projectdiscovery/retryablehttp-go v1.3.40
+	github.com/projectdiscovery/utils v0.12.2
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -19,7 +19,6 @@ require (
 require (
 	aead.dev/minisign v0.2.1 // indirect
 	github.com/Masterminds/semver/v3 v3.2.1 // indirect
-	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/akrylysov/pogreb v0.10.2 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
@@ -63,11 +62,12 @@ require (
 	github.com/muesli/termenv v0.15.3-0.20240618155329-98d742f6907a // indirect
 	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
 	github.com/projectdiscovery/blackrock v0.0.4 // indirect
-	github.com/projectdiscovery/fastdialer v0.6.6 // indirect
+	github.com/projectdiscovery/fastdialer v0.6.7 // indirect
+	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c // indirect
 	github.com/projectdiscovery/hmap v0.0.108 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
-	github.com/projectdiscovery/networkpolicy v0.1.61 // indirect
-	github.com/projectdiscovery/retryabledns v1.0.122 // indirect
+	github.com/projectdiscovery/networkpolicy v0.1.62 // indirect
+	github.com/projectdiscovery/retryabledns v1.1.0 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
