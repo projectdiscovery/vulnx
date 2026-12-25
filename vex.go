@@ -213,9 +213,12 @@ func vexComponent(ref string) map[string]string {
 		body, _, _ := strings.Cut(strings.TrimPrefix(ref, "pkg:"), "#")
 		body, _, _ = strings.Cut(body, "?")
 		path, version := body, ""
-		// the version follows the last "@", unless that one opens an npm scope written unescaped (pkg:npm/@scope/name)
-		if i := strings.LastIndex(body, "@"); i > 0 && body[i-1] != '/' {
-			path, version = body[:i], body[i+1:]
+		// the version follows the first "@" that is not an npm scope written unescaped (pkg:npm/@scope/name)
+		for i := 0; i < len(body); i++ {
+			if body[i] == '@' && (i == 0 || body[i-1] != '/') {
+				path, version = body[:i], body[i+1:]
+				break
+			}
 		}
 		c["name"] = unescapePURL(path[strings.LastIndex(path, "/")+1:])
 		if version != "" {
