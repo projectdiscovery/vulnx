@@ -118,6 +118,90 @@ func TestAddExtensions(t *testing.T) {
 	}
 }
 
+func TestSpaceSeparatedRegistryFlags(t *testing.T) {
+	tests := []struct {
+		name           string
+		cmd            []string
+		wantEco        string
+		wantSpec       string
+		wantRemote     bool
+		wantUnverified string
+	}{
+		{
+			name:    "official npm registry separated",
+			cmd:     []string{"npx", "--registry", "https://registry.npmjs.org/", "fine@1.0.0"},
+			wantEco: "npm", wantSpec: "fine@1.0.0",
+		},
+		{
+			name:    "official pypi extra index separated",
+			cmd:     []string{"uvx", "--extra-index-url", "https://pypi.org/simple", "mcp-srv==1.0.0"},
+			wantEco: "pypi", wantSpec: "mcp-srv==1.0.0",
+		},
+		{
+			name:    "official pypi index url separated",
+			cmd:     []string{"uvx", "--index-url", "https://pypi.org/simple", "mcp-srv==1.0.0"},
+			wantEco: "pypi", wantSpec: "mcp-srv==1.0.0",
+		},
+		{
+			name:    "non-default npm registry separated unpinned package",
+			cmd:     []string{"npx", "--registry", "https://npm.evil.example/", "mirrored@latest"},
+			wantEco: "npm", wantSpec: "mirrored@latest",
+			wantUnverified: "fetched from the registry npm.evil.example, not the ecosystem's own",
+		},
+		{
+			name:           "git source after official registry pair",
+			cmd:            []string{"npx", "--registry", "https://registry.npmjs.org/", "git+https://github.com/org/repo.git"},
+			wantRemote:     true,
+			wantUnverified: "fetched from github.com: whatever that source holds when the agent starts",
+		},
+		{
+			name:    "bunx official registry separated",
+			cmd:     []string{"bunx", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "pnpm dlx official registry separated",
+			cmd:     []string{"pnpm", "dlx", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "npm exec official registry separated",
+			cmd:     []string{"npm", "exec", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "bun x official registry separated",
+			cmd:     []string{"bun", "x", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "pipx run official index url separated",
+			cmd:     []string{"pipx", "run", "--index-url", "https://pypi.org/simple", "mcp-srv==1.0.0"},
+			wantEco: "pypi", wantSpec: "mcp-srv==1.0.0",
+		},
+		{
+			name:    "pipx run non-default index url separated unpinned package",
+			cmd:     []string{"pipx", "run", "--index-url", "https://pypi.evil.example/simple", "mcp-srv"},
+			wantEco: "pypi", wantSpec: "mcp-srv",
+			wantUnverified: "fetched from the registry pypi.evil.example, not the ecosystem's own",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			eco, spec := runnerPackage(tc.cmd)
+			if eco != tc.wantEco || spec != tc.wantSpec {
+				t.Errorf("runnerPackage(%v) = (%q, %q), want (%q, %q)", tc.cmd, eco, spec, tc.wantEco, tc.wantSpec)
+			}
+			if got := remoteSpec(tc.cmd); got != tc.wantRemote {
+				t.Errorf("remoteSpec(%v) = %v, want %v", tc.cmd, got, tc.wantRemote)
+			}
+			if got := unverifiedSource(tc.cmd); got != tc.wantUnverified {
+				t.Errorf("unverifiedSource(%v) = %q, want %q", tc.cmd, got, tc.wantUnverified)
+			}
+		})
+	}
+}
+
 func TestHostOf(t *testing.T) {
 	for source, want := range map[string]string{"git+https://token@git.example.com/x/y.git": "git.example.com",
 		"https://user:pass@npm.example:8443/": "npm.example", "git@github.com:org/repo.git": "github.com",

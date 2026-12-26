@@ -159,7 +159,22 @@ var (
 
 // remoteSpec reports a package runner given a git or URL source instead of a package name.
 func remoteSpec(command []string) bool {
-	return len(command) > 1 && slices.ContainsFunc(command[1:], gitSpec.MatchString)
+	if len(command) <= 1 {
+		return false
+	}
+	args := command[1:]
+	for i := 0; i < len(args); i++ {
+		if m := registryFlag.FindStringSubmatch(args[i]); m != nil {
+			if m[2] == "" && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if gitSpec.MatchString(args[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // unverifiedSource says where a package runner's command fetches from when that is a git or URL source or a
@@ -169,15 +184,18 @@ func unverifiedSource(command []string) string {
 		return ""
 	}
 	args := command[1:]
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if m := registryFlag.FindStringSubmatch(a); m != nil {
 			value := m[3]
 			if m[2] == "" && i+1 < len(args) {
-				value = args[i+1]
+				i++
+				value = args[i]
 			}
 			if value != "" && !knownRegistry.MatchString(value) {
 				return "fetched from the registry " + hostOf(value) + ", not the ecosystem's own"
 			}
+			continue
 		}
 		if gitSpec.MatchString(a) {
 			return "fetched from " + hostOf(a) + ": whatever that source holds when the agent starts"
