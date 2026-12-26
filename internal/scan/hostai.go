@@ -431,14 +431,14 @@ type runner struct {
 	from   []string   // flags whose value is the package
 }
 
-var pyRunnerValued = []string{"--with", "--python", "-p", "--index", "--index-url", "--default-index"}
+var pyRunnerValued = []string{"--with", "--python", "-p", "--index", "--index-url", "--extra-index-url", "--default-index"}
 
 var runners = map[string]runner{
-	"npx":  {eco: "npm", valued: []string{"-c", "--call"}, from: []string{"-p", "--package"}},
-	"bunx": {eco: "npm", from: []string{"-p", "--package"}},
-	"pnpm": {eco: "npm", words: [][]string{{"dlx"}}, from: []string{"--package"}},
-	"npm":  {eco: "npm", words: [][]string{{"exec"}, {"x"}}, from: []string{"-p", "--package"}},
-	"bun":  {eco: "npm", words: [][]string{{"x"}}, from: []string{"-p", "--package"}},
+	"npx":  {eco: "npm", valued: []string{"-c", "--call", "--registry"}, from: []string{"-p", "--package"}},
+	"bunx": {eco: "npm", valued: []string{"--registry"}, from: []string{"-p", "--package"}},
+	"pnpm": {eco: "npm", words: [][]string{{"dlx"}}, valued: []string{"--registry"}, from: []string{"--package"}},
+	"npm":  {eco: "npm", words: [][]string{{"exec"}, {"x"}}, valued: []string{"--registry"}, from: []string{"-p", "--package"}},
+	"bun":  {eco: "npm", words: [][]string{{"x"}}, valued: []string{"--registry"}, from: []string{"-p", "--package"}},
 	"uvx":  {eco: "pypi", valued: pyRunnerValued, from: []string{"--from"}},
 	"uv":   {eco: "pypi", words: [][]string{{"tool", "run"}}, valued: pyRunnerValued, from: []string{"--from"}},
 	"pipx": {eco: "pypi", words: [][]string{{"run"}}, valued: []string{"--python", "--pip-args"}, from: []string{"--spec"}},
