@@ -212,7 +212,14 @@ func vexComponent(ref string) map[string]string {
 		// pkg:type/namespace/name@version?qualifiers#subpath, with name and version percent-encoded
 		body, _, _ := strings.Cut(strings.TrimPrefix(ref, "pkg:"), "#")
 		body, _, _ = strings.Cut(body, "?")
-		path, version, _ := strings.Cut(body, "@")
+		path, version := body, ""
+		// the version follows the first "@" that is not an npm scope written unescaped (pkg:npm/@scope/name)
+		for i := 0; i < len(body); i++ {
+			if body[i] == '@' && (i == 0 || body[i-1] != '/') {
+				path, version = body[:i], body[i+1:]
+				break
+			}
+		}
 		c["name"] = unescapePURL(path[strings.LastIndex(path, "/")+1:])
 		if version != "" {
 			c["version"] = unescapePURL(version)

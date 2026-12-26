@@ -194,6 +194,10 @@ func TestVEXComponentDecodesPURL(t *testing.T) {
 		"pkg:deb/debian/foo@1%3A2.0-1?distro=debian-12": {"foo", "1:2.0-1"},
 		"pkg:golang/github.com/a/b@v1.2.3#sub/dir":      {"b", "v1.2.3"},
 		"pkg:npm/%40babel/core@7.0.0":                   {"core", "7.0.0"},
+		"pkg:npm/@babel/core@7.0.0":                     {"core", "7.0.0"},
+		"pkg:npm/@babel/core":                           {"core", ""},
+		"pkg:npm/%40babel/core":                         {"core", ""},
+		"pkg:maven/org.example/demo@1@build":            {"demo", "1@build"},
 	} {
 		c := vexComponent(ref)
 		if c["name"] != want[0] || c["version"] != want[1] || c["purl"] != ref || c["bom-ref"] != ref {
