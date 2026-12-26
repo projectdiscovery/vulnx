@@ -441,7 +441,7 @@ var runners = map[string]runner{
 	"bun":  {eco: "npm", words: [][]string{{"x"}}, valued: []string{"--registry"}, from: []string{"-p", "--package"}},
 	"uvx":  {eco: "pypi", valued: pyRunnerValued, from: []string{"--from"}},
 	"uv":   {eco: "pypi", words: [][]string{{"tool", "run"}}, valued: pyRunnerValued, from: []string{"--from"}},
-	"pipx": {eco: "pypi", words: [][]string{{"run"}}, valued: []string{"--python", "--pip-args"}, from: []string{"--spec"}},
+	"pipx": {eco: "pypi", words: [][]string{{"run"}}, valued: []string{"--python", "--pip-args", "--index-url"}, from: []string{"--spec"}},
 }
 
 // runnerPackage is the package a command line fetches and runs ("npx -y @scope/server@1.2.0 --flag" gives npm and

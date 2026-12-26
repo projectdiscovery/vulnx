@@ -154,6 +154,37 @@ func TestSpaceSeparatedRegistryFlags(t *testing.T) {
 			wantRemote:     true,
 			wantUnverified: "fetched from github.com: whatever that source holds when the agent starts",
 		},
+		{
+			name:    "bunx official registry separated",
+			cmd:     []string{"bunx", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "pnpm dlx official registry separated",
+			cmd:     []string{"pnpm", "dlx", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "npm exec official registry separated",
+			cmd:     []string{"npm", "exec", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "bun x official registry separated",
+			cmd:     []string{"bun", "x", "--registry", "https://registry.npmjs.org/", "srv@1.0.0"},
+			wantEco: "npm", wantSpec: "srv@1.0.0",
+		},
+		{
+			name:    "pipx run official index url separated",
+			cmd:     []string{"pipx", "run", "--index-url", "https://pypi.org/simple", "mcp-srv==1.0.0"},
+			wantEco: "pypi", wantSpec: "mcp-srv==1.0.0",
+		},
+		{
+			name:    "pipx run non-default index url separated unpinned package",
+			cmd:     []string{"pipx", "run", "--index-url", "https://pypi.evil.example/simple", "mcp-srv"},
+			wantEco: "pypi", wantSpec: "mcp-srv",
+			wantUnverified: "fetched from the registry pypi.evil.example, not the ecosystem's own",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
