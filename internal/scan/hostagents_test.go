@@ -148,6 +148,12 @@ func TestSpaceSeparatedRegistryFlags(t *testing.T) {
 			wantEco: "npm", wantSpec: "mirrored@latest",
 			wantUnverified: "fetched from the registry npm.evil.example, not the ecosystem's own",
 		},
+		{
+			name:           "git source after official registry pair",
+			cmd:            []string{"npx", "--registry", "https://registry.npmjs.org/", "git+https://github.com/org/repo.git"},
+			wantRemote:     true,
+			wantUnverified: "fetched from github.com: whatever that source holds when the agent starts",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
