@@ -60,3 +60,27 @@ func TestIgnoreCRLF(t *testing.T) {
 		}
 	}
 }
+
+// TestIgnoreNonASCII matches patterns with names outside ASCII, literal and escaped, as git does.
+func TestIgnoreNonASCII(t *testing.T) {
+	f := parseIgnore("/r", []byte("caché/\n/ビルド/\nü*.lock\nназва?.txt\n\\é.log\n!über.lock\n"), false)
+	for _, c := range []struct {
+		path string
+		dir  bool
+		want bool
+	}{
+		{"caché", true, true},
+		{"src/caché", true, true},
+		{"cache", true, false},
+		{"ビルド", true, true},
+		{"src/ビルド", true, false}, // anchored
+		{"ünit.lock", false, true},
+		{"über.lock", false, false}, // re-included
+		{"назва1.txt", false, true},
+		{"é.log", false, true},
+	} {
+		if _, excluded := f.match("/r/"+c.path, c.dir); excluded != c.want {
+			t.Errorf("%s: excluded %v, want %v", c.path, excluded, c.want)
+		}
+	}
+}

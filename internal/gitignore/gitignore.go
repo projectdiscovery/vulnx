@@ -117,9 +117,10 @@ func globRegexp(glob string) string {
 			i += end + 1
 		case c == '\\' && i+1 < len(glob):
 			i++
-			b.WriteString(regexp.QuoteMeta(string(glob[i])))
+			b.WriteString(regexp.QuoteMeta(glob[i : i+1]))
 		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+			// the byte itself: string(c) would turn each byte of a non-ASCII character into a character of its own
+			b.WriteString(regexp.QuoteMeta(glob[i : i+1]))
 		}
 	}
 	return b.String()
